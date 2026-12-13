@@ -82,7 +82,7 @@ async def send_premium(bot, chat_id, text: str, **kwargs):
 
 import os
 
-# ---- Core credentials -------------------------------------------------
+# ---- Core credentials ------------------------------------------------
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "8506734003:AAFKldrYZ2RltlV2EiUbsqqDEQ0t6HvaMbk")  # set this via environment variable, never hardcode it
 
 # Primary owner (super-admin). This ID can never be removed via the panel.
@@ -525,6 +525,15 @@ def mark_free_file_used(user_id: int):
         )
 
 
+def reset_free_file_used(user_id: int):
+    """Called after a user deletes their free-tier file — frees up their
+    single free upload slot again so they can upload a new one."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE users SET free_file_used = 0 WHERE user_id = ?", (user_id,)
+        )
+
+
 # ------------------------------------------------------------- settings --
 def get_setting(key: str) -> str:
     with get_conn() as conn:
@@ -839,12 +848,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass  # backup channel not reachable yet — don't block the user
 
     caption = (
-        f"Hey, {user.first_name} 👋\n"
-        f"Welcome to Rᴅx Hᴏsᴛɪɴɢ Bᴏᴛ ❤️\n\n"
+        f"𝐇𝐄𝐘, {user.first_name} 👋\n"
+        f"𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐑𝐃𝐗 𝐇𝐎𝐒𝐓𝐈𝐍𝐆 𝐁𝐎𝐓 ❤️\n\n"
         f"╔════════════════╗\n"
-        f"║ 🔥 𝐖ᴇʟᴄᴏᴍᴇ 𝐓ᴏ — 𝐁ᴏᴛ 🔥\n"
+        f"║ 🔥 𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐑𝐃𝐗— 𝐁𝐎𝐓 🔥\n"
         f"╠════════════════╣\n"
-        f"║ 💎 𝐏ᴀɪᴅ 𝐁ᴏᴛ 𝐀ɴᴅ 𝐔ɴʟɪᴍɪᴛᴇᴅ\n"
+        f"║ 💎 𝐏𝐀𝐈𝐃 𝐁𝐎𝐓 𝐀𝐍𝐃 𝐔𝐍𝐋𝐈𝐌𝐢𝐓𝐄𝐃\n"
         f"╚════════════════╝"
     )
     text, entities = render_premium(caption)
@@ -902,7 +911,7 @@ def build_profile_text(user, tg_user) -> str:
 
 PLANS_TEXT = (
     "╭━━━━━━━━━━━━━━━━━━━━╮\n"
-    "🪪 𝐏ʟᴀɴs 𝐏ᴀᴄᴋᴀɢᴇs 🪪\n"
+    "🪪 𝐏𝐋𝐀𝐍 𝐏𝐀𝐂𝐊𝐆𝐄𝐒 🪪\n"
     "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
     "💰 Select Package For Use 💰\n\n"
     "⚡ Fast & Secure ⚡\n"
@@ -1235,7 +1244,11 @@ async def maybe_handle_file_upload(update: Update, context: ContextTypes.DEFAULT
 
     if not premium:
         u = get_user(user.id)
-        if u and u["free_file_used"]:
+        # Live file count bhi check karo — delete ke baad count 0 ho jata hai,
+        # isliye free user dobara upload kar sakta hai. Sirf free_file_used
+        # flag pe bharosa nahi karna chahiye (warna delete ke baad bhi block
+        # ho jayega).
+        if u and u["free_file_used"] and count_user_hosted_files(user.id) > 0:
             await update.message.reply_text(
                 "❌ Free users may host only 1 file. Buy premium to host more "
                 "via 🪪 Plans & Packages."
@@ -1482,7 +1495,8 @@ async def file_pkg_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ── NEW: File delete handler ──
 async def file_delete_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Deletes the file: stops it if running, removes the on-disk folder,
-    then drops the DB row. Then returns the user to their refreshed file list."""
+    then drops the DB row. Free users get their single free slot back so
+    they can upload a new file."""
     query = update.callback_query
     await query.answer()
     file_id = int(query.data.split(":")[1])
@@ -1507,6 +1521,11 @@ async def file_delete_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # 3) Drop the DB row
     delete_file(file_id)
+
+    # 3b) Free user ne apni file delete ki — free slot wapas khol do
+    # taaki wo dobara upload kar sake (premium users pe koi limit nahi).
+    if not is_premium(update.effective_user.id):
+        reset_free_file_used(update.effective_user.id)
 
     await query.answer("🗑️ File deleted.", show_alert=True)
 
@@ -2150,36 +2169,6 @@ def _reset_stale_running_files():
         conn.execute("UPDATE files SET status = 'stopped' WHERE status = 'running'")
 
 
-def _start_dummy_web_server():
-    """Render's 'Web Service' type requires at least one bound port, or it
-    kills the service after ~5 min with 'No open ports detected'. Our bot
-    uses long-polling (no inbound port needed), so we open a trivial HTTP
-    server purely to satisfy Render's health check. Background workers
-    don't need this — but free-tier Render only offers Web Service."""
-    import threading
-    import http.server
-    import socketserver
-
-    port = int(os.environ.get("PORT", 8080))
-
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.end_headers()
-            self.wfile.write(b"OK")
-
-        def log_message(self, *args):
-            pass  # silence per-request logs
-
-    def _serve():
-        with socketserver.TCPServer(("0.0.0.0", port), _Handler) as httpd:
-            httpd.serve_forever()
-
-    threading.Thread(target=_serve, daemon=True).start()
-    logger.info("Dummy web server listening on port %s", port)
-
-
 def main():
     _check_ptb_version_for_style()
 
@@ -2243,9 +2232,6 @@ def main():
 
     # Hourly backup snapshot
     app.job_queue.run_repeating(hourly_backup_job, interval=BACKUP_INTERVAL_SECONDS, first=BACKUP_INTERVAL_SECONDS)
-
-    # ── NEW: keep Render happy on free tier (bind a dummy port) ──
-    _start_dummy_web_server()
 
     logger.info("✅ Bot started.")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
