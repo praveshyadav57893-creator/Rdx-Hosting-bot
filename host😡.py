@@ -82,7 +82,7 @@ async def send_premium(bot, chat_id, text: str, **kwargs):
 
 import os
 
-# ---- Core credentials ------------------------------------------------
+# ---- Core credentials -------------------------------------------------
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "8506734003:AAFKldrYZ2RltlV2EiUbsqqDEQ0t6HvaMbk")  # set this via environment variable, never hardcode it
 
 # Primary owner (super-admin). This ID can never be removed via the panel.
@@ -839,12 +839,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass  # backup channel not reachable yet — don't block the user
 
     caption = (
-        f"𝐇𝐄𝐘, {user.first_name} 👋\n"
-        f"𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐑𝐃𝐗 𝐇𝐎𝐒𝐓𝐈𝐍𝐆 𝐁𝐎𝐓 ❤️\n\n"
+        f"Hey, {user.first_name} 👋\n"
+        f"Welcome to Rᴅx Hᴏsᴛɪɴɢ Bᴏᴛ ❤️\n\n"
         f"╔════════════════╗\n"
-        f"║ 🔥 𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐑𝐃𝐗— 𝐁𝐎𝐓 🔥\n"
+        f"║ 🔥 𝐖ᴇʟᴄᴏᴍᴇ 𝐓ᴏ — 𝐁ᴏᴛ 🔥\n"
         f"╠════════════════╣\n"
-        f"║ 💎 𝐏𝐀𝐈𝐃 𝐁𝐎𝐓 𝐀𝐍𝐃 𝐔𝐍𝐋𝐈𝐌𝐢𝐓𝐄𝐃\n"
+        f"║ 💎 𝐏ᴀɪᴅ 𝐁ᴏᴛ 𝐀ɴᴅ 𝐔ɴʟɪᴍɪᴛᴇᴅ\n"
         f"╚════════════════╝"
     )
     text, entities = render_premium(caption)
@@ -902,7 +902,7 @@ def build_profile_text(user, tg_user) -> str:
 
 PLANS_TEXT = (
     "╭━━━━━━━━━━━━━━━━━━━━╮\n"
-    "🪪 𝐏𝐋𝐀𝐍 𝐏𝐀𝐂𝐊𝐆𝐄𝐒 🪪\n"
+    "🪪 𝐏ʟᴀɴs 𝐏ᴀᴄᴋᴀɢᴇs 🪪\n"
     "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
     "💰 Select Package For Use 💰\n\n"
     "⚡ Fast & Secure ⚡\n"
@@ -2150,6 +2150,36 @@ def _reset_stale_running_files():
         conn.execute("UPDATE files SET status = 'stopped' WHERE status = 'running'")
 
 
+def _start_dummy_web_server():
+    """Render's 'Web Service' type requires at least one bound port, or it
+    kills the service after ~5 min with 'No open ports detected'. Our bot
+    uses long-polling (no inbound port needed), so we open a trivial HTTP
+    server purely to satisfy Render's health check. Background workers
+    don't need this — but free-tier Render only offers Web Service."""
+    import threading
+    import http.server
+    import socketserver
+
+    port = int(os.environ.get("PORT", 8080))
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"OK")
+
+        def log_message(self, *args):
+            pass  # silence per-request logs
+
+    def _serve():
+        with socketserver.TCPServer(("0.0.0.0", port), _Handler) as httpd:
+            httpd.serve_forever()
+
+    threading.Thread(target=_serve, daemon=True).start()
+    logger.info("Dummy web server listening on port %s", port)
+
+
 def main():
     _check_ptb_version_for_style()
 
@@ -2191,7 +2221,7 @@ def main():
     app.add_handler(CallbackQueryHandler(file_restart_callback, pattern="^file_restart:"))
     app.add_handler(CallbackQueryHandler(file_logs_callback, pattern="^file_logs:"))
     app.add_handler(CallbackQueryHandler(file_pkg_callback, pattern="^file_pkg:"))
-    # ── NEW: file delete handler registration ──
+    # ── file delete handler registration ──
     app.add_handler(CallbackQueryHandler(file_delete_callback, pattern="^file_delete:"))
 
     app.add_handler(CallbackQueryHandler(contact_reply_callback, pattern="^contact_reply:"))
@@ -2213,6 +2243,9 @@ def main():
 
     # Hourly backup snapshot
     app.job_queue.run_repeating(hourly_backup_job, interval=BACKUP_INTERVAL_SECONDS, first=BACKUP_INTERVAL_SECONDS)
+
+    # ── NEW: keep Render happy on free tier (bind a dummy port) ──
+    _start_dummy_web_server()
 
     logger.info("✅ Bot started.")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
