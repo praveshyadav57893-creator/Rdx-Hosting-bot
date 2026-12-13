@@ -16,6 +16,7 @@ import threading
 import http.server
 import socketserver
 import asyncio
+import concurrent.futures
 from contextlib import contextmanager
 
 from telegram import (
@@ -1310,7 +1311,9 @@ async def maybe_handle_admin_text(update, context):
     return False
 
 async def maybe_handle_pkg_name(update, context):
-    """Handles the package name input after user taps Install Pkg."""
+    """Handles the package name input after user taps Install Pkg.
+    FIXED: uses asyncio.get_running_loop(), ThreadPoolExecutor, --no-cache-dir,
+    --timeout, --retries, and 10-min timeout so it never hangs on Render."""
     file_id = context.user_data.get(AWAIT_PKG_NAME)
     if not file_id:
         return False
@@ -1331,32 +1334,67 @@ async def maybe_handle_pkg_name(update, context):
         await reply_premium(update.message, "❌ File not found.")
         return True
 
-    await reply_premium(update.message, f"⏳ Installing `{text}` ...", parse_mode="Markdown")
-
-    loop = asyncio.get_event_loop()
+    # Send editable status message
+    status_msg = await update.message.reply_text(
+        f"⏳ Installing `{text}` ...\n"
+        f"This may take 1–3 minutes.\n\n"
+        f"Please wait, do not send another command.",
+        parse_mode="Markdown"
+    )
 
     def _do_install():
         try:
             result = subprocess.run(
-                [sys.executable, "-m", "pip", "install", text],
-                capture_output=True, text=True, timeout=180,
+                [sys.executable, "-m", "pip", "install",
+                 "--no-cache-dir",
+                 "--timeout", "60",
+                 "--retries", "3",
+                 text],
+                capture_output=True,
+                text=True,
+                timeout=600,  # 10 minutes max
             )
             return result.returncode, (result.stdout or "") + (result.stderr or "")
         except subprocess.TimeoutExpired:
-            return -1, "❌ Install timed out."
+            return -1, "❌ Install timed out after 10 minutes."
         except Exception as e:
             return -1, f"❌ Install failed: {e}"
 
-    returncode, output = await loop.run_in_executor(None, _do_install)
+    # Use asyncio.get_running_loop() — safe on Python 3.10+
+    loop = asyncio.get_running_loop()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            returncode, output = await asyncio.wait_for(
+                loop.run_in_executor(pool, _do_install),
+                timeout=620,
+            )
+        except asyncio.TimeoutError:
+            returncode, output = -1, "❌ Install timed out at the asyncio level."
 
     if returncode == 0:
-        tail = output.strip()[-1000:] if output.strip() else "No output."
-        await update.message.reply_text(
-            f"✅ Package `{text}` installed!\n\n<pre>{tail}</pre>", parse_mode="HTML")
+        tail = output.strip()[-1000:] if output.strip() else "Installed successfully."
+        try:
+            await status_msg.edit_text(
+                f"✅ Package `{text}` installed successfully!\n\n<pre>{tail}</pre>",
+                parse_mode="HTML"
+            )
+        except Exception:
+            await update.message.reply_text(
+                f"✅ Package `{text}` installed!\n\n<pre>{tail}</pre>",
+                parse_mode="HTML"
+            )
     else:
         tail = output.strip()[-1500:] if output.strip() else "No output."
-        await update.message.reply_text(
-            f"❌ Failed to install `{text}` (exit {returncode})\n\n<pre>{tail}</pre>", parse_mode="HTML")
+        try:
+            await status_msg.edit_text(
+                f"❌ Failed to install `{text}` (exit {returncode})\n\n<pre>{tail}</pre>",
+                parse_mode="HTML"
+            )
+        except Exception:
+            await update.message.reply_text(
+                f"❌ Failed to install `{text}` (exit {returncode})\n\n<pre>{tail}</pre>",
+                parse_mode="HTML"
+            )
 
     return True
 
