@@ -959,12 +959,25 @@ async def file_logs_callback(update, context):
     logs = read_hosted_logs(file_id)
     await query.message.reply_text(f"<pre>{logs[-3500:]}</pre>", parse_mode="HTML")
 
+AWAIT_PKG_NAME = "await_pkg_name"
+
 async def file_pkg_callback(update, context):
     query = update.callback_query
     await query.answer()
+    file_id = int(query.data.split(":")[1])
+    file_row = get_file(file_id)
+    if file_row is None or file_row["user_id"] != update.effective_user.id:
+        await query.answer("Not found.", show_alert=True)
+        return
+    context.user_data[AWAIT_PKG_NAME] = file_id
     await query.message.reply_text(
-        "⚙️ Install package feature coming soon.\n"
-        "Send the package name and admin will install it manually for now.")
+        f"⚙️ Install Package\n\n"
+        f"📄 File: {file_row['file_name']}\n\n"
+        f"Send the package name to install.\n"
+        f"Example: `requests` or `flask` or `pandas`\n\n"
+        f"Send /cancel to abort.",
+        parse_mode="Markdown"
+    )
 
 async def file_delete_callback(update, context):
     query = update.callback_query
@@ -1209,6 +1222,7 @@ async def maybe_handle_broadcast(update, context):
     return True
 
 async def maybe_handle_admin_text(update, context):
+    """Central dispatcher for all admin text states."""
     ud = context.user_data
     text = (update.message.text or "").strip() if update.message.text else None
 
@@ -1295,6 +1309,57 @@ async def maybe_handle_admin_text(update, context):
 
     return False
 
+async def maybe_handle_pkg_name(update, context):
+    """Handles the package name input after user taps Install Pkg."""
+    file_id = context.user_data.get(AWAIT_PKG_NAME)
+    if not file_id:
+        return False
+    del context.user_data[AWAIT_PKG_NAME]
+
+    text = (update.message.text or "").strip()
+    if not text or text == "/cancel":
+        await reply_premium(update.message, "❌ Package install cancelled.")
+        return True
+
+    import re as _re
+    if not _re.match(r"^[A-Za-z0-9_\-\.\[\]=<>!~]+$", text):
+        await reply_premium(update.message, "❌ Invalid package name.")
+        return True
+
+    file_row = get_file(file_id)
+    if file_row is None:
+        await reply_premium(update.message, "❌ File not found.")
+        return True
+
+    await reply_premium(update.message, f"⏳ Installing `{text}` ...", parse_mode="Markdown")
+
+    loop = asyncio.get_event_loop()
+
+    def _do_install():
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "pip", "install", text],
+                capture_output=True, text=True, timeout=180,
+            )
+            return result.returncode, (result.stdout or "") + (result.stderr or "")
+        except subprocess.TimeoutExpired:
+            return -1, "❌ Install timed out."
+        except Exception as e:
+            return -1, f"❌ Install failed: {e}"
+
+    returncode, output = await loop.run_in_executor(None, _do_install)
+
+    if returncode == 0:
+        tail = output.strip()[-1000:] if output.strip() else "No output."
+        await update.message.reply_text(
+            f"✅ Package `{text}` installed!\n\n<pre>{tail}</pre>", parse_mode="HTML")
+    else:
+        tail = output.strip()[-1500:] if output.strip() else "No output."
+        await update.message.reply_text(
+            f"❌ Failed to install `{text}` (exit {returncode})\n\n<pre>{tail}</pre>", parse_mode="HTML")
+
+    return True
+
 # ---- disclaimer ----
 async def disclaimer_cmd(update, context):
     await update.message.reply_text(DISCLAIMER_HI, reply_markup=disclaimer_inline())
@@ -1336,11 +1401,11 @@ ADMIN_MENU_ROUTES = {
 
 async def text_router(update, context):
     text = update.message.text or ""
+
+    # Package name input — must be BEFORE admin text
+    if await maybe_handle_pkg_name(update, context):
+        return
     if await maybe_handle_admin_text(update, context):
-        return
-    if await maybe_handle_redeem_text(update, context):
-        return
-    if await maybe_handle_admin_reply(update, context):
         return
     if await maybe_handle_contact_message(update, context):
         return
