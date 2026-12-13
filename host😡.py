@@ -761,7 +761,7 @@ def file_manage_inline(file_id: int, status: str):
         ]
     )
     rows.append([InlineKeyboardButton("Install Pkg", callback_data=f"file_pkg:{file_id}", style="primary", icon_custom_emoji_id="5341715473882955310")])
-    # ── NEW: colorful Delete button ──
+    # ── colorful Delete button ──
     rows.append([InlineKeyboardButton("Delete File", callback_data=f"file_delete:{file_id}", style="danger", icon_custom_emoji_id="6129486856212979482")])
     rows.append([InlineKeyboardButton("Back", callback_data="my_files", style="primary", icon_custom_emoji_id="5471937446368975982")])
     return InlineKeyboardMarkup(rows)
@@ -1492,7 +1492,6 @@ async def file_pkg_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-# ── NEW: File delete handler ──
 async def file_delete_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Deletes the file: stops it if running, removes the on-disk folder,
     then drops the DB row. Free users get their single free slot back so
@@ -1523,7 +1522,6 @@ async def file_delete_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     delete_file(file_id)
 
     # 3b) Free user ne apni file delete ki — free slot wapas khol do
-    # taaki wo dobara upload kar sake (premium users pe koi limit nahi).
     if not is_premium(update.effective_user.id):
         reset_free_file_used(update.effective_user.id)
 
@@ -2169,6 +2167,36 @@ def _reset_stale_running_files():
         conn.execute("UPDATE files SET status = 'stopped' WHERE status = 'running'")
 
 
+def _start_dummy_web_server():
+    """Render's 'Web Service' type requires at least one bound port, or it
+    kills the service after ~5 min with 'No open ports detected'. Our bot
+    uses long-polling (no inbound port needed), so we open a trivial HTTP
+    server purely to satisfy Render's health check. Background workers
+    don't need this — but free-tier Render only offers Web Service."""
+    import threading
+    import http.server
+    import socketserver
+
+    port = int(os.environ.get("PORT", 8080))
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"OK")
+
+        def log_message(self, *args):
+            pass  # silence per-request logs
+
+    def _serve():
+        with socketserver.TCPServer(("0.0.0.0", port), _Handler) as httpd:
+            httpd.serve_forever()
+
+    threading.Thread(target=_serve, daemon=True).start()
+    logger.info("Dummy web server listening on port %s", port)
+
+
 def main():
     _check_ptb_version_for_style()
 
@@ -2210,7 +2238,6 @@ def main():
     app.add_handler(CallbackQueryHandler(file_restart_callback, pattern="^file_restart:"))
     app.add_handler(CallbackQueryHandler(file_logs_callback, pattern="^file_logs:"))
     app.add_handler(CallbackQueryHandler(file_pkg_callback, pattern="^file_pkg:"))
-    # ── file delete handler registration ──
     app.add_handler(CallbackQueryHandler(file_delete_callback, pattern="^file_delete:"))
 
     app.add_handler(CallbackQueryHandler(contact_reply_callback, pattern="^contact_reply:"))
@@ -2232,6 +2259,9 @@ def main():
 
     # Hourly backup snapshot
     app.job_queue.run_repeating(hourly_backup_job, interval=BACKUP_INTERVAL_SECONDS, first=BACKUP_INTERVAL_SECONDS)
+
+    # ── NEW: keep Render happy on free tier (bind a dummy port) ──
+    _start_dummy_web_server()
 
     logger.info("✅ Bot started.")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
