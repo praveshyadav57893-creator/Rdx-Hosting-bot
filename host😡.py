@@ -82,7 +82,7 @@ async def send_premium(bot, chat_id, text: str, **kwargs):
 
 import os
 
-# ---- Core credentials -------------------------------------------------
+# ---- Core credentials ------------------------------------------------
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "8506734003:AAFKldrYZ2RltlV2EiUbsqqDEQ0t6HvaMbk")  # set this via environment variable, never hardcode it
 
 # Primary owner (super-admin). This ID can never be removed via the panel.
@@ -487,6 +487,13 @@ def set_file_status(file_id: int, status: str, container_name: str = None):
             )
 
 
+def delete_file(file_id: int):
+    """Removes the file row from the DB entirely. Caller is responsible for
+    stopping any running process and cleaning up the on-disk folder."""
+    with get_conn() as conn:
+        conn.execute("DELETE FROM files WHERE file_id = ?", (file_id,))
+
+
 def count_user_hosted_files(user_id: int) -> int:
     with get_conn() as conn:
         return conn.execute(
@@ -745,6 +752,8 @@ def file_manage_inline(file_id: int, status: str):
         ]
     )
     rows.append([InlineKeyboardButton("Install Pkg", callback_data=f"file_pkg:{file_id}", style="primary", icon_custom_emoji_id="5341715473882955310")])
+    # ── NEW: colorful Delete button ──
+    rows.append([InlineKeyboardButton("Delete File", callback_data=f"file_delete:{file_id}", style="danger", icon_custom_emoji_id="6129486856212979482")])
     rows.append([InlineKeyboardButton("Back", callback_data="my_files", style="primary", icon_custom_emoji_id="5471937446368975982")])
     return InlineKeyboardMarkup(rows)
 
@@ -830,12 +839,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass  # backup channel not reachable yet — don't block the user
 
     caption = (
-        f"Hey, {user.first_name} 👋\n"
-        f"Welcome to Rᴅx Hᴏsᴛɪɴɢ Bᴏᴛ ❤️\n\n"
+        f"𝐇𝐄𝐘, {user.first_name} 👋\n"
+        f"𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐑𝐃𝐗 𝐇𝐎𝐒𝐓𝐈𝐍𝐆 𝐁𝐎𝐓 ❤️\n\n"
         f"╔════════════════╗\n"
-        f"║ 🔥 𝐖ᴇʟᴄᴏᴍᴇ 𝐓ᴏ — 𝐁ᴏᴛ 🔥\n"
+        f"║ 🔥 𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐑𝐃𝐗— 𝐁𝐎𝐓 🔥\n"
         f"╠════════════════╣\n"
-        f"║ 💎 𝐏ᴀɪᴅ 𝐁ᴏᴛ 𝐀ɴᴅ 𝐔ɴʟɪᴍɪᴛᴇᴅ\n"
+        f"║ 💎 𝐏𝐀𝐈𝐃 𝐁𝐎𝐓 𝐀𝐍𝐃 𝐔𝐍𝐋𝐈𝐌𝐢𝐓𝐄𝐃\n"
         f"╚════════════════╝"
     )
     text, entities = render_premium(caption)
@@ -893,7 +902,7 @@ def build_profile_text(user, tg_user) -> str:
 
 PLANS_TEXT = (
     "╭━━━━━━━━━━━━━━━━━━━━╮\n"
-    "🪪 𝐏ʟᴀɴs 𝐏ᴀᴄᴋᴀɢᴇs 🪪\n"
+    "🪪 𝐏𝐋𝐀𝐍 𝐏𝐀𝐂𝐊𝐆𝐄𝐒 🪪\n"
     "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
     "💰 Select Package For Use 💰\n\n"
     "⚡ Fast & Secure ⚡\n"
@@ -1470,6 +1479,44 @@ async def file_pkg_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+# ── NEW: File delete handler ──
+async def file_delete_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Deletes the file: stops it if running, removes the on-disk folder,
+    then drops the DB row. Then returns the user to their refreshed file list."""
+    query = update.callback_query
+    await query.answer()
+    file_id = int(query.data.split(":")[1])
+    file_row = get_file(file_id)
+    if file_row is None or file_row["user_id"] != update.effective_user.id:
+        await query.answer("Not found.", show_alert=True)
+        return
+
+    # 1) Stop the process if it's currently running
+    try:
+        stop_hosted_process(file_id)
+    except Exception:
+        pass
+
+    # 2) Remove the on-disk folder (downloaded file + output.log)
+    folder = _file_dir(file_id)
+    try:
+        if os.path.exists(folder):
+            shutil.rmtree(folder, ignore_errors=True)
+    except Exception:
+        pass
+
+    # 3) Drop the DB row
+    delete_file(file_id)
+
+    await query.answer("🗑️ File deleted.", show_alert=True)
+
+    files = list_user_files(update.effective_user.id)
+    if not files:
+        await safe_edit_text(query, "📁 You haven't uploaded any files yet.")
+    else:
+        await safe_edit_text(query, "📁 Your Files", reply_markup=my_files_inline(files))
+
+
 # ==========================================================================
 # Source: handlers/contact.py — contact-support flow with admin reply
 # ==========================================================================
@@ -1904,7 +1951,7 @@ Please read all terms and conditions carefully before using our VPS Hosting Serv
 1. No Refund Policy — once VPS Hosting is purchased, no refund will be issued under any circumstances.
 2. Prohibited Content Policy — our VPS Hosting may not be used to host malware, viruses, trojans, phishing pages, scam websites, illegal tools, harmful scripts, or any harm-causing file/code/website.
 3. Hosting Suspension Policy — if a user is found misusing our hosting, or our systems detect malicious activity, that user's VPS hosting may be suspended or terminated without prior notice.
-4. User Responsibility — the user is fully responsible for all data, files, websites, applications, and code hosted on the VPS, and must ensure their content is legal and safe.
+4. User Responsibility — the user is fully responsible for all data, files, websites, applications, and code hosted on the VPS, and the user must ensure their content is legal and safe.
 5. Allowed Usage — website hosting, bot hosting, application hosting, database hosting, development/testing projects, and other legal services.
 6. Security & Abuse — any abuse activity, unauthorized access, attacking services, spam, or activity harmful to other users is strictly prohibited.
 
@@ -2144,6 +2191,8 @@ def main():
     app.add_handler(CallbackQueryHandler(file_restart_callback, pattern="^file_restart:"))
     app.add_handler(CallbackQueryHandler(file_logs_callback, pattern="^file_logs:"))
     app.add_handler(CallbackQueryHandler(file_pkg_callback, pattern="^file_pkg:"))
+    # ── NEW: file delete handler registration ──
+    app.add_handler(CallbackQueryHandler(file_delete_callback, pattern="^file_delete:"))
 
     app.add_handler(CallbackQueryHandler(contact_reply_callback, pattern="^contact_reply:"))
 
