@@ -1,6 +1,7 @@
 """
 Rᴅx Hᴏsᴛɪɴɢ Bᴏᴛ — single-file build
 All buttons working: Run, Stop, Restart, Logs, Delete, Install Pkg.
+Premium files never expire.
 """
 
 import os
@@ -159,12 +160,16 @@ def is_premium(user_id):
     return bool(u and u["premium_until"] > int(time.time()))
 
 def grant_premium_days(user_id, days):
+    """Grant premium AND remove expiry from all this user's existing files,
+    so their files never get auto-stopped by the free-tier expiry job."""
     now = int(time.time())
     with get_conn() as conn:
         row = conn.execute("SELECT premium_until FROM users WHERE user_id = ?", (user_id,)).fetchone()
         base = max(now, row["premium_until"] if row else 0)
         new_until = base + days * 86400
         conn.execute("UPDATE users SET premium_until = ? WHERE user_id = ?", (new_until, user_id))
+        # ✅ FIX: premium milte hi saari files ka expiry hata do
+        conn.execute("UPDATE files SET expires_at = 0 WHERE user_id = ?", (user_id,))
         return new_until
 
 def set_banned(user_id, banned):
@@ -696,9 +701,9 @@ async def buy_plan_callback(update, context):
     context.user_data[AWAITING_SCREENSHOT] = {"days": days, "price": price}
     caption = (
         "📲 𝐒ᴄᴀɴ 𝐓ʜᴇ 𝐐𝐑 𝐂ᴏᴅᴇ\n"
-        f"💰 𝐏ᴀʏ 𝐄xᴀᴄᴛʟʏ ₹{price}\n\n"
-        "📸 𝐏ᴀʏᴍᴇɴᴛ 𝐊ᴇ 𝐁ᴀᴀᴅ 𝐒ᴄʀᴇᴇɴ𝐬𝐡ᴏ𝐭 𝐒ᴇɴᴅ 𝐊ᴀʀᴏ\n\n"
-        "⏳ 𝐀𝐝𝐦𝐢𝐧 𝐕𝐞𝐫𝐢𝐟𝐲 𝐊𝐚𝐫𝐞ɢ𝐚."
+        f"💰 𝐏𝐚𝐲 𝐄𝐱𝐚𝐜𝐭𝐥𝐲 ₹{price}\n\n"
+        "📸 𝐏𝐚𝐲𝐦𝐞𝐧𝐭 𝐊𝐞 𝐁𝐚𝐚𝐝 𝐒𝐜𝐫𝐞𝐞𝐧𝐬𝐡𝐨𝐭 𝐒𝐞𝐧𝐝 𝐊𝐚𝐫𝐨\n\n"
+        "⏳ 𝐀𝐝𝐦𝐢𝐧 𝐕𝐞𝐫𝐢𝐟𝐲 𝐊𝐚𝐫𝐞𝐠𝐚."
     )
     text, entities = render_premium(caption)
     if qr_file_id:
@@ -806,7 +811,7 @@ async def maybe_handle_file_upload(update, context):
             return True
         expires_at = int(time.time()) + FREE_FILE_LIFETIME_HOURS * 3600
     else:
-        expires_at = 0
+        expires_at = 0  # premium: no forced expiry
     file_row_id = add_file(user.id, doc.file_name, doc.file_id, expires_at)
     if not premium:
         mark_free_file_used(user.id)
@@ -1244,7 +1249,8 @@ async def maybe_handle_admin_text(update, context):
             grant_premium_days(uid, days)
             await reply_premium(update.message, f"✅ Premium updated for {uid}.")
             try:
-                await send_premium(context.bot, uid, f"💎 {days} days premium granted!")
+                await send_premium(context.bot, uid, f"💎 {days} days premium granted!\n"
+                                                       f"Your files will never expire now.")
             except Exception:
                 pass
         else:
@@ -1334,7 +1340,6 @@ async def maybe_handle_pkg_name(update, context):
         await reply_premium(update.message, "❌ File not found.")
         return True
 
-    # Send editable status message
     status_msg = await update.message.reply_text(
         f"⏳ Installing `{text}` ...\n"
         f"This may take 1–3 minutes.\n\n"
@@ -1352,7 +1357,7 @@ async def maybe_handle_pkg_name(update, context):
                  text],
                 capture_output=True,
                 text=True,
-                timeout=600,  # 10 minutes max
+                timeout=600,
             )
             return result.returncode, (result.stdout or "") + (result.stderr or "")
         except subprocess.TimeoutExpired:
@@ -1360,7 +1365,6 @@ async def maybe_handle_pkg_name(update, context):
         except Exception as e:
             return -1, f"❌ Install failed: {e}"
 
-    # Use asyncio.get_running_loop() — safe on Python 3.10+
     loop = asyncio.get_running_loop()
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         try:
@@ -1440,7 +1444,6 @@ ADMIN_MENU_ROUTES = {
 async def text_router(update, context):
     text = update.message.text or ""
 
-    # Package name input — must be BEFORE admin text
     if await maybe_handle_pkg_name(update, context):
         return
     if await maybe_handle_admin_text(update, context):
@@ -1486,7 +1489,21 @@ async def video_router(update, context):
 # ==========================================================================
 
 async def expire_free_files_job(context):
+    """Only expire FREE users' files. Premium users never expire.
+
+    ✅ FIX: is_premium() check — agar user premium hai to file ko
+    'expires_at = 0' set karke skip kar do, koi 'free trial ended'
+    message nahi bhejna.
+    """
     for file_row in get_expired_running_files():
+        # Premium user — never expire. Clean up flag so future scans skip.
+        if is_premium(file_row["user_id"]):
+            with get_conn() as conn:
+                conn.execute("UPDATE files SET expires_at = 0 WHERE file_id = ?",
+                             (file_row["file_id"],))
+            continue
+
+        # Free user — actually expire
         try:
             stop_hosted_process(file_row["file_id"])
         except Exception as e:
@@ -1580,11 +1597,9 @@ def main():
     _reset_stale_running_files()
     app = Application.builder().token(BOT_TOKEN).build()
 
-    # Commands
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("redeem", redeem_cmd))
 
-    # Callbacks
     app.add_handler(CallbackQueryHandler(show_plans_callback, pattern="^show_plans$"))
     app.add_handler(CallbackQueryHandler(back_main_callback, pattern="^back_main$"))
     app.add_handler(CallbackQueryHandler(buy_plan_callback, pattern="^buy_plan:"))
@@ -1608,17 +1623,14 @@ def main():
     app.add_handler(CallbackQueryHandler(maintenance_on_callback, pattern="^maint_on$"))
     app.add_handler(CallbackQueryHandler(maintenance_off_callback, pattern="^maint_off$"))
 
-    # Message routers
     app.add_handler(MessageHandler(filters.PHOTO, photo_router))
     app.add_handler(MessageHandler(filters.VIDEO, video_router))
     app.add_handler(MessageHandler(filters.Document.ALL, document_router))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
 
-    # Jobs
     app.job_queue.run_repeating(expire_free_files_job, interval=300, first=60)
     app.job_queue.run_repeating(hourly_backup_job, interval=BACKUP_INTERVAL_SECONDS, first=BACKUP_INTERVAL_SECONDS)
 
-    # Dummy web server for Render
     _start_dummy_web_server()
 
     logger.info("✅ Bot started.")
