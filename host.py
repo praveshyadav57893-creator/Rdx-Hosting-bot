@@ -42,7 +42,7 @@ from telegram.ext import (
 # CONFIG
 # ==========================================================================
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8506734003:AAFKldrYZ2RltlV2EiUbsqqDEQ0t6HvaMbk")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8506734003:AAHlD5_3a-SFVPRTRD6IrTMg7YXClvmxPOo")
 OWNER_ID = 8485798078
 BACKUP_CHANNEL_ID = -1004392151338
 DB_PATH = os.environ.get("BOT_DB_PATH", "bot_data.db")
