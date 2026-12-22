@@ -8,6 +8,13 @@ What's inside
   / composer.json auto install, then run
 • Per-file controls: Run / Stop / Restart / Logs / Install Pkg / Delete (bot + web panel)
 • Crash monitor: process exit hone par status + exit code update, log tail bhi
+• v3 AUTO-DEPENDENCY ENGINE: file ke `import` statements khud scan hote hain, missing
+  packages khud install (bulk, ek hi pip call, binary wheels = fast). Crash pe traceback
+  se missing/galat package detect karke khud fix + retry hota hai.
+  Alias fix built-in: telegram → python-telegram-bot, telebot → pyTelegramBotAPI,
+  PIL → Pillow, cv2 → opencv-python-headless, yaml → PyYAML, bs4 → beautifulsoup4 …
+• v3 DAILY ACTIVE USERS: aaj ke active users, 7-din active, aaj ke naye users
+  (/status aur web panel dono me)
 • Free tier: 1 file, 2 hour auto-stop. Premium: unlimited, never expires
 • Premium system: plans, QR payment + screenshot approval, redeem keys, manual grant
 • Admin controller: admins, premium, keys, ban/unban, maintenance, broadcast,
@@ -54,6 +61,8 @@ import socketserver
 import asyncio
 import atexit
 import types
+import re
+import ast
 from contextlib import contextmanager
 
 from telegram import (
@@ -77,7 +86,7 @@ from telegram.ext import (
 # CONFIG
 # ==========================================================================
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8506734003:AAHP69vVNBoxso4johZ_MfKEAe21-sHwJ1o")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8506734003:AAFKldrYZ2RltlV2EiUbsqqDEQ0t6HvaMbk")
 OWNER_ID = 8485798078
 BACKUP_CHANNEL_ID = -1004392151338
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -197,10 +206,23 @@ def _migrate(conn):
         if col not in have:
             conn.execute(f"ALTER TABLE files ADD COLUMN {col} {ddl}")
 
+def _migrate_v3(conn):
+    """v3: daily-active tracking + users.last_seen."""
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS active_days (
+        day TEXT NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (day, user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_active_day ON active_days(day);
+    """)
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)")}
+    if "last_seen" not in cols:
+        conn.execute("ALTER TABLE users ADD COLUMN last_seen INTEGER DEFAULT 0")
+
 def init_db():
     with get_conn() as conn:
         conn.executescript(SCHEMA)
         _migrate(conn)
+        _migrate_v3(conn)
         conn.execute("INSERT OR IGNORE INTO admins (user_id, added_by, added_at) VALUES (?, ?, ?)",
                      (OWNER_ID, OWNER_ID, int(time.time())))
         for k, v in DEFAULT_SETTINGS.items():
@@ -208,14 +230,18 @@ def init_db():
 
 # ---- users ----
 def upsert_user(user_id, username, first_name):
+    now = int(time.time())
+    day = time.strftime("%Y-%m-%d")
     with get_conn() as conn:
         row = conn.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        # ✅ DAILY ACTIVE: har message pe aaj ka din record (distinct user/day)
+        conn.execute("INSERT OR IGNORE INTO active_days (day, user_id) VALUES (?, ?)", (day, user_id))
         if row is None:
-            conn.execute("INSERT INTO users (user_id, username, first_name, joined_at) VALUES (?, ?, ?, ?)",
-                         (user_id, username, first_name, int(time.time())))
+            conn.execute("INSERT INTO users (user_id, username, first_name, joined_at, last_seen) VALUES (?, ?, ?, ?, ?)",
+                         (user_id, username, first_name, now, now))
             return True
-        conn.execute("UPDATE users SET username = ?, first_name = ? WHERE user_id = ?",
-                     (username, first_name, user_id))
+        conn.execute("UPDATE users SET username = ?, first_name = ?, last_seen = ? WHERE user_id = ?",
+                     (username, first_name, now, user_id))
         return False
 
 def get_user(user_id):
@@ -259,6 +285,30 @@ def count_premium_users():
     with get_conn() as conn:
         return conn.execute("SELECT COUNT(*) c FROM users WHERE premium_until > ?",
                             (int(time.time()),)).fetchone()["c"]
+
+# ---- daily active users (DAU) ----
+def count_dau(day=None):
+    day = day or time.strftime("%Y-%m-%d")
+    with get_conn() as conn:
+        return conn.execute("SELECT COUNT(*) c FROM active_days WHERE day = ?", (day,)).fetchone()["c"]
+
+def count_active_since(days=7):
+    since = time.strftime("%Y-%m-%d", time.localtime(time.time() - max(1, days) * 86400))
+    with get_conn() as conn:
+        return conn.execute("SELECT COUNT(DISTINCT user_id) c FROM active_days WHERE day > ?",
+                            (since,)).fetchone()["c"]
+
+def dau_series(days=7):
+    out = []
+    for i in range(days - 1, -1, -1):
+        day = time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400))
+        out.append({"day": day, "users": count_dau(day)})
+    return out
+
+def count_new_today():
+    since = int(time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d")))
+    with get_conn() as conn:
+        return conn.execute("SELECT COUNT(*) c FROM users WHERE joined_at >= ?", (since,)).fetchone()["c"]
 
 # ---- admins ----
 def is_admin(user_id):
@@ -379,6 +429,10 @@ def stats_snapshot():
     return {
         "users": count_users(),
         "premium": count_premium_users(),
+        "dau": count_dau(),
+        "dau7": count_active_since(7),
+        "new_today": count_new_today(),
+        "dau_series": dau_series(7),
         "files_total": row["total"] or 0,
         "files_running": max(row["running"] or 0,
                              sum(1 for fid in list(RUNNING_PROCESSES.keys()) if is_running(fid))),
@@ -905,14 +959,350 @@ def pip_install(pkgs, python_exe=None):
         break
     return False, last
 
+# ---- SMART DEPENDENCY RESOLVER (auto · bulk · fast) ----------------------
+# PyPI pe "telegram" naam ka dummy 0.0.1 package hai — usse install karne par
+# "No module named telegram" / "cannot import name 'Update'" aata hai.
+# Neeche ka map module naam ko ASLI package se jodta hai.
+PKG_ALIASES = {
+    "telegram": "python-telegram-bot",
+    "telegram_ext": "python-telegram-bot",
+    "telegram.ext": "python-telegram-bot",
+    "telebot": "pyTelegramBotAPI",
+    "telethon": "telethon",
+    "pyrogram": "pyrogram",
+    "aiogram": "aiogram",
+    "PIL": "Pillow",
+    "cv2": "opencv-python-headless",
+    "yaml": "PyYAML",
+    "bs4": "beautifulsoup4",
+    "dotenv": "python-dotenv",
+    "jwt": "PyJWT",
+    "Crypto": "pycryptodome",
+    "Cryptodome": "pycryptodomex",
+    "nacl": "PyNaCl",
+    "OpenSSL": "pyOpenSSL",
+    "magic": "python-magic",
+    "docx": "python-docx",
+    "pptx": "python-pptx",
+    "fitz": "PyMuPDF",
+    "serial": "pyserial",
+    "sklearn": "scikit-learn",
+    "dateutil": "python-dateutil",
+    "MySQLdb": "mysqlclient",
+    "psycopg2": "psycopg2-binary",
+    "bson": "pymongo",
+    "firebase_admin": "firebase-admin",
+    "discord": "discord.py",
+    "googleapiclient": "google-api-python-client",
+    "sqlalchemy": "SQLAlchemy",
+    "flask": "Flask",
+    "django": "Django",
+    "flask_sqlalchemy": "Flask-SQLAlchemy",
+    "werkzeug": "Werkzeug",
+    "qrcode": "qrcode",
+    "reportlab": "reportlab",
+    "pydantic": "pydantic",
+    "uvicorn": "uvicorn",
+    "fastapi": "fastapi",
+}
+
+# inke wheel bade hote hain — sirf ready binary se install (source build = slow)
+HEAVY_PKGS = {
+    "pandas", "numpy", "scipy", "scikit-learn", "matplotlib", "opencv-python-headless",
+    "torch", "torchvision", "tensorflow", "pymupdf", "psycopg2-binary", "mysqlclient",
+    "lxml", "cryptography", "pycryptodome", "grpcio", "firebase-admin",
+    "google-api-python-client", "pillow",
+}
+
+_MISS_RE = re.compile(r"ModuleNotFoundError: No module named '([A-Za-z0-9_.]+)'")
+_IMP_RE = re.compile(r"ImportError: cannot import name '[^']+' from '([A-Za-z0-9_.]+)'")
+_STDLIB = set(getattr(sys, "stdlib_module_names", ())) or set()
+
+# dummy/placeholder packages pakadne ke liye — in modules me ye attribute hona chahiye
+PROBE_ATTRS = {
+    "telegram": "Update",
+    "telebot": "TeleBot",
+    "PIL": "Image",
+    "cv2": "imread",
+    "yaml": "safe_load",
+    "bs4": "BeautifulSoup",
+    "fitz": "open",
+    "docx": "Document",
+}
+
+
+def _module_ok(py, mod):
+    """venv python me module sach me usable hai? (dummy package false-positive nahi)."""
+    attr = PROBE_ATTRS.get(mod)
+    code = f"from {mod} import {attr}" if attr else f"import {mod}"
+    try:
+        res = subprocess.run([py, "-c", code], capture_output=True, timeout=40)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _module_checked(py, mod):
+    """true = module+attribute import ho raha hai. Check na ho paye to None."""
+    attr = PROBE_ATTRS.get(mod)
+    if not attr:
+        return None
+    return _module_ok(py, mod)
+
+
+def _norm_dist(name):
+    return re.sub(r"[-_.]+", "-", (name or "").strip().lower())
+
+
+def _pkg_name(spec):
+    m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._\-]*)", spec or "")
+    return m.group(1) if m else ""
+
+
+def normalize_spec(spec):
+    """`telegram` -> `python-telegram-bot`, `PIL` -> `Pillow`. Version pins bache rehte hain."""
+    s = (spec or "").strip()
+    if not s:
+        return ""
+    name = _pkg_name(s)
+    real = PKG_ALIASES.get(name)
+    if real is None:
+        lowered = {k.lower(): v for k, v in PKG_ALIASES.items()}
+        real = lowered.get(name.lower())
+    if real and real != name:
+        return real + s[len(name):]
+    return s
+
+
+_FREEZE_CACHE = {}
+
+
+def _pip_freeze(py, max_age=90):
+    now = time.time()
+    cached = _FREEZE_CACHE.get(py)
+    if cached and now - cached[0] < max_age:
+        return cached[1]
+    dists = set()
+    try:
+        res = subprocess.run([py, "-m", "pip", "list", "--format=freeze", "--disable-pip-version-check"],
+                             capture_output=True, text=True, timeout=90)
+        for line in (res.stdout or "").splitlines():
+            name = _pkg_name(line.split("==")[0])
+            if name and not line.startswith("#"):
+                dists.add(_norm_dist(name))
+    except Exception:
+        pass
+    _FREEZE_CACHE[py] = (now, dists)
+    return dists
+
+
+def _missing_packages(py, modules):
+    """module names -> pip specs (jo pehle se installed AUR usable hain wo skip)."""
+    freeze = {_norm_dist(d) for d in _pip_freeze(py)}
+    todo, seen = [], set()
+    for mod in modules:
+        top = (mod or "").split(".")[0]
+        if not top or top.startswith("_") or top in seen:
+            continue
+        seen.add(top)
+        real = PKG_ALIASES.get(top) or PKG_ALIASES.get(top.lower()) or top
+        if _norm_dist(real) in freeze:
+            # dist to hai — lekin dummy/placeholder ho sakta hai, attribute probe karo
+            probed = _module_checked(py, top)
+            if probed is None or probed:
+                continue
+        todo.append(real)
+    return todo
+
+
+def scan_imports(work_dir, max_files=250, max_size=400_000):
+    """Project ke saare .py files ke top-level imports (stdlib aur local skip)."""
+    mods = set()
+    count = 0
+    for root, dirs, files in os.walk(work_dir):
+        dirs[:] = [d for d in dirs if d not in
+                   ("venv", ".venv", "node_modules", "__pycache__", ".git", "site-packages", ".mypy_cache")]
+        for name in files:
+            if not name.endswith(".py"):
+                continue
+            count += 1
+            if count > max_files:
+                return sorted(mods)
+            path = os.path.join(root, name)
+            try:
+                if os.path.getsize(path) > max_size:
+                    continue
+                with open(path, "r", errors="replace") as f:
+                    tree = ast.parse(f.read(), filename=path)
+            except Exception:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        mods.add(alias.name.split(".")[0])
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level == 0 and node.module:
+                        mods.add(node.module.split(".")[0])
+    local = set()
+    try:
+        for entry in os.listdir(work_dir):
+            p = os.path.join(work_dir, entry)
+            if entry.endswith(".py"):
+                local.add(entry[:-3])
+            elif os.path.isdir(p) and os.path.isfile(os.path.join(p, "__init__.py")):
+                local.add(entry)
+    except OSError:
+        pass
+    return sorted(m for m in mods if m and m not in _STDLIB and m not in local and m != "__future__")
+
+
+def fast_pip_install(pkgs, python_exe=None, upgrade=False):
+    """BULK install — saare packages ek hi pip call me, quiet + binary wheels + cache.
+    Heavy packages pehle `--only-binary=:all:` se try hote hain (build nahi = fast)."""
+    py = python_exe or sys.executable
+    specs = [s for s in dict.fromkeys(normalize_spec(p) for p in pkgs) if s]
+    if not specs:
+        return True, "nothing to install"
+    heavy = any(_pkg_name(s).lower() in HEAVY_PKGS for s in specs)
+    base = [py, "-m", "pip", "install", "--no-input", "--disable-pip-version-check",
+            "--progress-bar", "off", "--timeout", "45", "--retries", "2",
+            "--upgrade-strategy", "only-if-needed", "--prefer-binary", "-q"]
+    if upgrade:
+        base.append("--upgrade")
+    attempts = []
+    if heavy:
+        attempts.append(base + ["--only-binary=:all:"] + specs)
+    attempts.append(base + specs)
+    attempts.append(base + ["--break-system-packages"] + specs)
+    attempts.append(base + ["--user"] + specs)
+    last = ""
+    for cmd in attempts:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=DEP_INSTALL_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            last = "pip install timed out"
+            continue
+        except Exception as e:
+            return False, f"pip failed: {e}"
+        out = ((res.stdout or "") + (res.stderr or "")).strip()
+        if res.returncode == 0:
+            _FREEZE_CACHE.pop(py, None)
+            return True, out or "installed"
+        last = out
+        low = out.lower()
+        if not any(k in low for k in ("externally-managed", "permission denied", "read-only",
+                                      "no module named pip", "only-binary", "no matching distribution",
+                                      "could not find a version")):
+            break
+    return False, last
+
+
+def auto_install_deps(file_id, work_dir, py=None):
+    """File ke imports khud padho aur missing packages khud install kar do (bulk)."""
+    py = py or _venv_python(file_id) or sys.executable
+    try:
+        mods = scan_imports(work_dir)
+    except Exception as e:
+        return [f"import scan failed: {e}"]
+    if not mods:
+        return []
+    dummies = []
+    for mod in mods:
+        dummies.extend(_wrong_dummy_dists(py, mod))
+    dummies = list(dict.fromkeys(dummies))
+    if dummies:
+        _pip_uninstall(py, dummies)
+    todo = _missing_packages(py, mods)
+    if not todo:
+        return ([f"wrong package hataya: {', '.join(dummies)}"] if dummies else [])
+    ok, out = fast_pip_install(todo, py)
+    if ok:
+        note = f"AUTO-INSTALLED {len(todo)}: {', '.join(todo)}"
+        if dummies:
+            note += f" (galat package hataya: {', '.join(dummies)})"
+        return [note]
+    done, failed = [], []
+    for spec in todo:
+        single_ok, _ = fast_pip_install([spec], py)
+        (done if single_ok else failed).append(spec)
+    notes = []
+    if done:
+        notes.append(f"AUTO-INSTALLED: {', '.join(done)}")
+    if failed:
+        notes.append(f"auto-install failed: {', '.join(failed)}")
+    return notes
+
+
+def _pip_uninstall(py, dists):
+    if not dists:
+        return False
+    try:
+        subprocess.run([py, "-m", "pip", "uninstall", "-y"] + list(dists),
+                       capture_output=True, text=True, timeout=180)
+        _FREEZE_CACHE.pop(py, None)
+        return True
+    except Exception:
+        return False
+
+
+def _wrong_dummy_dists(py, mod_top):
+    """`pip install telegram` ne dummy package daala ho to usse pakdo (hatane ke liye)."""
+    real = PKG_ALIASES.get(mod_top) or PKG_ALIASES.get(mod_top.lower())
+    if not real or _norm_dist(real) == _norm_dist(mod_top):
+        return []
+    freeze = {_norm_dist(d) for d in _pip_freeze(py)}
+    return [mod_top] if _norm_dist(mod_top) in freeze else []
+
+
+def repair_python_deps(file_id, log_text, py=None):
+    """Crash log padh ke missing/galat package khud theek karo. Returns kya kiya."""
+    py = py or _venv_python(file_id) or sys.executable
+    mods = []
+    for m in _MISS_RE.finditer(log_text or ""):
+        mods.append(m.group(1).split(".")[0])
+    for m in _IMP_RE.finditer(log_text or ""):
+        mods.append(m.group(1).split(".")[0])
+    mods = list(dict.fromkeys(mods))
+    if not mods:
+        return []
+    actions = []
+    dummies = []
+    for mod in mods:
+        dummies.extend(_wrong_dummy_dists(py, mod))
+    dummies = list(dict.fromkeys(dummies))
+    if dummies:
+        _pip_uninstall(py, dummies)
+        actions.append(f"wrong package hataya: {', '.join(dummies)}")
+    todo = _missing_packages(py, mods)
+    if todo:
+        ok, out = fast_pip_install(todo, py)
+        if ok:
+            actions.append(f"installed: {', '.join(todo)}")
+        else:
+            actions.append(f"install failed: {', '.join(todo)}")
+    # ✅ verify: install ke baad bhi import na chale to force reinstall
+    broken = [m for m in mods if m in PROBE_ATTRS and not _module_ok(py, m)]
+    if broken:
+        retry = [PKG_ALIASES.get(m, m) for m in broken]
+        _pip_uninstall(py, list(dict.fromkeys(retry + broken)))
+        ok2, _ = fast_pip_install(list(dict.fromkeys(retry)), py, upgrade=True)
+        actions.append(f"force reinstall: {', '.join(retry)}" if ok2
+                       else f"force reinstall failed: {', '.join(retry)}")
+    return actions
+
+
 def ensure_python_env(file_id, work_dir):
     exe = _venv_python(file_id)
     notes = []
     if exe is None:
         venv_dir = os.path.join(_file_dir(file_id), "venv")
         try:
-            res = subprocess.run([sys.executable, "-m", "venv", venv_dir],
+            # --system-site-packages: host ke ready packages inherit -> install fast
+            res = subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", venv_dir],
                                  capture_output=True, text=True, timeout=300)
+            if res.returncode != 0:
+                res = subprocess.run([sys.executable, "-m", "venv", venv_dir],
+                                     capture_output=True, text=True, timeout=300)
             exe = _venv_python(file_id)
             if res.returncode != 0:
                 notes.append("venv not available, using system python")
@@ -924,7 +1314,10 @@ def ensure_python_env(file_id, work_dir):
     req = os.path.join(work_dir, "requirements.txt")
     if os.path.isfile(req):
         ok, out = pip_install(["-r", "requirements.txt"], py)
+        _FREEZE_CACHE.pop(py, None)
         notes.append("requirements.txt installed" if ok else f"requirements failed: {out[-300:]}")
+    # ✅ AUTO-INSTALL: file ke `import` statements padh ke missing packages khud install
+    notes.extend(auto_install_deps(file_id, work_dir, py))
     return py, notes
 
 def ensure_node_deps(work_dir):
@@ -1067,46 +1460,56 @@ def start_hosted_process(file_id, entry_path):
         existing = RUNNING_PROCESSES.get(file_id)
         if existing is not None and existing.poll() is None:
             return False, "⚠️ Already running."
-    try:
-        argv, cwd = build_command(entry_path, file_id)
-    except ValueError as e:
-        set_file_status(file_id, "error")
-        return False, f"❌ {e}"
     log_path = _log_path(file_id)
-    _rotate_log(log_path)
-    try:
-        log_fh = open(log_path, "ab", buffering=0)
-        log_fh.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start: {' '.join(argv)} =====\n".encode())
-    except Exception as e:
-        return False, f"❌ Cannot open log: {e}"
-    try:
-        proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
-                                stdout=log_fh, stderr=subprocess.STDOUT,
-                                start_new_session=True)
-    except Exception as e:
-        set_file_status(file_id, "error")
-        return False, f"❌ Failed to start: {e}"
-    finally:
+    ext = os.path.splitext(entry_path)[1].lower()
+    for attempt in range(2):
         try:
-            log_fh.close()
-        except Exception:
-            pass
-    time.sleep(1.2)
-    if proc.poll() is not None:
-        tail = read_hosted_logs(file_id, 700)
+            argv, cwd = build_command(entry_path, file_id)
+        except ValueError as e:
+            set_file_status(file_id, "error")
+            return False, f"❌ {e}"
+        _rotate_log(log_path)
+        try:
+            log_fh = open(log_path, "ab", buffering=0)
+            log_fh.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} start: {' '.join(argv)} =====\n".encode())
+        except Exception as e:
+            return False, f"❌ Cannot open log: {e}"
+        try:
+            proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                                    stdout=log_fh, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+        except Exception as e:
+            set_file_status(file_id, "error")
+            return False, f"❌ Failed to start: {e}"
+        finally:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+        time.sleep(1.6)
+        if proc.poll() is None:
+            with PROC_LOCK:
+                RUNNING_PROCESSES[file_id] = proc
+            set_file_entry(file_id, entry_path)
+            set_file_status(file_id, "running")
+            threading.Thread(target=_watch_process, args=(file_id, proc), daemon=True).start()
+            return True, ("🟢 Started — missing packages khud install ho gaye the." if attempt
+                          else "🟢 Started.")
+        tail = read_hosted_logs(file_id, 1200)
         code = proc.returncode
         mark_file_exit(file_id, code)
         if code == 0:
             set_file_status(file_id, "stopped")
             return True, f"✅ Chal gaya aur finish ho gaya (exit 0).\n\n{tail}"
+        # ✅ AUTO-REPAIR: traceback se missing/galat package pakdo, install karo, dobara chalao
+        if attempt == 0 and ext == ".py":
+            actions = repair_python_deps(file_id, tail)
+            if actions:
+                continue
         set_file_status(file_id, "error")
         return False, f"❌ Crashed right away (exit {code}).\n\n{tail}"
-    with PROC_LOCK:
-        RUNNING_PROCESSES[file_id] = proc
-    set_file_entry(file_id, entry_path)
-    set_file_status(file_id, "running")
-    threading.Thread(target=_watch_process, args=(file_id, proc), daemon=True).start()
-    return True, "🟢 Started."
+    set_file_status(file_id, "error")
+    return False, "❌ Crashed right away (auto-install ke baad bhi)."
 
 def stop_hosted_process(file_id):
     with PROC_LOCK:
@@ -1667,10 +2070,16 @@ async def file_pkg_callback(update, context):
     context.user_data[AWAIT_PKG_NAME] = file_id
     entry = file_row["entry_file"] or file_row["file_name"]
     is_node = entry.lower().endswith((".js", ".mjs", ".cjs", ".ts", ".mts"))
-    hint = "axios / express / telegraf" if is_node else "requests / flask / pandas"
+    hint = "axios / express / telegraf" if is_node else "python-telegram-bot / requests / pandas"
     await query.message.reply_text(
         f"⚙️ Install Package\n\n📄 File: {file_row['file_name']}\n"
-        f"📦 Manager: {'npm' if is_node else 'pip'}\n\nSend package name.\nExample: {hint}\n\n/cancel to abort.")
+        f"📦 Manager: {'npm' if is_node else 'pip'}\n\n"
+        f"Send package name — bulk bhi chalega:\n"
+        f"`{hint}`\n"
+        f"ya ek saath: `telegram, telebot, requests, pillow`\n\n"
+        f"✅ Aliases auto-fix (telegram → python-telegram-bot)\n"
+        f"✅ Pehle se installed ho to skip (fast)\n\n/cancel to abort.",
+        parse_mode="Markdown")
 
 
 async def file_delete_callback(update, context):
@@ -1856,6 +2265,8 @@ async def status_cmd(update, context):
         disk_str = "unknown"
     running = sum(1 for f in list_all_files(500) if is_running(f["file_id"]))
     text = (f"📊 Bot Status\n\n👥 Total Users: {count_users()}\n"
+            f"👤 Active Today: {count_dau()} | 7d: {count_active_since(7)}\n"
+            f"🆕 New Today: {count_new_today()}\n"
             f"📁 Total Files: {count_all_files()}\n🟢 Running: {running}\n"
             f"💎 Premium Users: {count_premium_users()}\n"
             f"🛠️ Maintenance: {'ON' if is_maintenance() else 'OFF'}\n"
@@ -2055,7 +2466,9 @@ async def maybe_handle_pkg_name(update, context):
     if not text or text == "/cancel":
         await reply_premium(update.message, "❌ Package install cancelled.")
         return True
-    if not all(c.isalnum() or c in "_-.[]=<>!~/:@+" for c in text):
+    raw = text.replace("\n", ",").replace(" ", ",")
+    specs = [s.strip() for s in raw.split(",") if s.strip()]
+    if not specs or not all(all(c.isalnum() or c in "_-.[]=<>!~/:@+" for c in s) for s in specs):
         await reply_premium(update.message, "❌ Invalid package name.")
         return True
 
@@ -2066,38 +2479,46 @@ async def maybe_handle_pkg_name(update, context):
     entry = file_row["entry_file"] or file_row["file_name"]
     is_node = entry.lower().endswith((".js", ".mjs", ".cjs", ".ts", ".mts"))
     work_dir = file_row["work_dir"] or _file_dir(file_id)
+    if not is_node:
+        # ✅ alias fix: telegram -> python-telegram-bot, telebot -> pyTelegramBotAPI, PIL -> Pillow
+        specs = [s for s in dict.fromkeys(normalize_spec(s) for s in specs)]
+    label = ", ".join(specs)
 
     status_msg = await update.message.reply_text(
-        f"⏳ Installing `{text}` via {'npm' if is_node else 'pip'} …\n"
-        f"1–3 minutes lag sakte hain, please wait.", parse_mode="Markdown")
+        f"⏳ Installing {len(specs)} package(s): `{label[:200]}` …\n"
+        f"Auto alias + binary wheels — usually fast.", parse_mode="Markdown")
 
     def _do_install():
         if is_node:
             npm = shutil.which("npm")
             if not npm:
-                return -1, "npm is not installed on this server"
-            res = subprocess.run([npm, "install", text, "--no-audit", "--no-fund", "--loglevel=error"],
+                return -1, "npm is not installed on this server", []
+            res = subprocess.run([npm, "install"] + specs + ["--no-audit", "--no-fund", "--loglevel=error"],
                                  cwd=work_dir, capture_output=True, text=True, timeout=DEP_INSTALL_TIMEOUT)
-            return res.returncode, ((res.stdout or "") + (res.stderr or ""))
-        ok, out = pip_install([text], _venv_python(file_id) or sys.executable)
-        return (0 if ok else 1), out
+            return res.returncode, ((res.stdout or "") + (res.stderr or "")), []
+        py = _venv_python(file_id) or sys.executable
+        todo = _missing_packages(py, specs)
+        if not todo:
+            return 0, "already installed — skip (fast path)", []
+        ok, out = fast_pip_install(todo, py)
+        return (0 if ok else 1), out, todo
 
     try:
-        returncode, output = await asyncio.wait_for(asyncio.to_thread(_do_install), timeout=660)
+        returncode, output, _todo = await asyncio.wait_for(asyncio.to_thread(_do_install), timeout=660)
     except asyncio.TimeoutError:
-        returncode, output = -1, "Install timed out."
+        returncode, output, _todo = -1, "Install timed out.", []
 
     tail = html_lib.escape((output or "No output.").strip()[-1200:])
     if returncode == 0:
-        body = f"✅ Installed `{text}`.\n\n<pre>{tail}</pre>"
+        body = f"✅ Installed: `{label}`\n\n<pre>{tail}</pre>"
     else:
-        body = f"❌ Install failed `{text}` (exit {returncode})\n\n<pre>{tail}</pre>"
+        body = f"❌ Install failed: `{label}` (exit {returncode})\n\n<pre>{tail}</pre>"
     try:
         await status_msg.edit_text(body, parse_mode="HTML")
     except Exception:
         await update.message.reply_text(body[:3900], parse_mode="HTML")
     if returncode == 0 and (file_row["entry_file"] or ""):
-        await update.message.reply_text(f"🔄 `{text}` install ho gaya. Bot restart karega taaki import chal jaye.",
+        await update.message.reply_text("🔄 Install done. Bot restart ho raha hai taaki import chal jaye.",
                                         parse_mode="Markdown")
         await asyncio.to_thread(stop_hosted_process, file_id)
         started, msg = await asyncio.to_thread(start_hosted_process, file_id, file_row["entry_file"])
@@ -2450,15 +2871,22 @@ def _panel_install_pkg(file_id, pkg):
         return False, "file not found"
     entry = row["entry_file"] or ""
     work_dir = row["work_dir"] or _file_dir(file_id)
+    specs = [s for s in re.split(r"[,\s]+", (pkg or "").strip()) if s]
+    if not specs:
+        return False, "no package given"
     if entry.lower().endswith((".js", ".mjs", ".cjs", ".ts", ".mts")):
         npm = shutil.which("npm")
         if not npm:
             return False, "npm not installed"
-        res = subprocess.run([npm, "install", pkg, "--no-audit", "--no-fund", "--loglevel=error"],
+        res = subprocess.run([npm, "install"] + specs + ["--no-audit", "--no-fund", "--loglevel=error"],
                              cwd=work_dir, capture_output=True, text=True, timeout=DEP_INSTALL_TIMEOUT)
         return res.returncode == 0, ((res.stdout or "") + (res.stderr or ""))[-800:]
-    ok, out = pip_install([pkg], _venv_python(file_id) or sys.executable)
-    return ok, out[-800:]
+    py = _venv_python(file_id) or sys.executable
+    todo = _missing_packages(py, specs)
+    if not todo:
+        return True, "already installed (skipped)"
+    ok, out = fast_pip_install(todo, py)
+    return ok, (out or "")[-800:]
 
 
 def _panel_run(file_id):
@@ -2490,6 +2918,14 @@ def _panel_run(file_id):
                 set_file_status(file_id, "error")
                 return
         stop_hosted_process(file_id)
+        if entry and entry.lower().endswith(".py"):
+            try:
+                for note in auto_install_deps(file_id, row["work_dir"] or _file_dir(file_id)):
+                    with open(_log_path(file_id), "ab") as fh:
+                        fh.write(f"[deps] {note}\n".encode())
+            except Exception as e:
+                with open(_log_path(file_id), "ab") as fh:
+                    fh.write(f"[deps] scan failed: {e}\n".encode())
         ok, msg = start_hosted_process(file_id, entry)
         if not ok:
             with open(_log_path(file_id), "ab") as fh:
@@ -2598,7 +3034,8 @@ return '<span class="pill stop">● '+esc(s.toUpperCase())+'</span>';}
 async function refresh(){const st=await api('/api/state');if(!st)return;state=st;
 const s=st.stats;
 document.getElementById('cards').innerHTML=[
-['Users',s.users],['Premium',s.premium],['Files',s.files_total],['Running',s.files_running],
+['Users',s.users],['Premium',s.premium],['Active today',s.dau],['Active 7d',s.dau7],['New today',s.new_today],
+['Files',s.files_total],['Running',s.files_running],
 ['Pending payments',s.pending_payments],['Unused keys',s.unused_keys]
 ].map(([k,v])=>'<div class="card"><div class="k">'+k+'</div><div class="v">'+v+'</div></div>').join('');
 document.getElementById('maint').textContent='Maintenance: '+(s.maintenance?'ON':'OFF');
