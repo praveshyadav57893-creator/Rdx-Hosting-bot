@@ -1,8 +1,18 @@
 """
-Rᴅx Hᴏsᴛɪɴɢ Bᴏᴛ + Web Admin Panel — single file, zero extra deps.
+Rᴅx Hᴏsᴛɪɴɢ Bᴏᴛ v4 + Premium Web Admin Panel — single file, zero extra deps.
 
 What's inside
 -------------
+• v4 AI AUTO-FIX: har file ke saath "AutoFix" button (Run / Stop / Delete wali row me).
+  Tap karo -> error log + code AI ko bheja jata hai -> fixed code wapas -> syntax verify
+  -> backup (.autofix.bak) -> deps install -> auto run. AI key optional (env me do to
+  OpenAI/Groq/OpenRouter use hoga, warna built-in free AI engine).
+• v4 MY FILES RULE: upload ke baad file My Files me tabhi dikhti hai jab admin APPROVE
+  kar de. Pending / rejected files My Files me nahi aate — approve hone ke baad turant
+  list me + Run / Stop / Restart / Logs / AutoFix / Delete buttons.
+• v4 PREMIUM LOOK: stylish bot screens (premium emoji + clean typography) aur naya
+  fully redesigned web panel (Sora / JetBrains Mono fonts, glass cards, search,
+  filters, toasts, log viewer with AutoFix).
 • Upload ANY file type (py, js, ts, php, sh, perl, ruby, go, java, c/c++, html, shebang scripts)
 • Upload a ZIP / TAR project — auto extract, entry file detect, requirements.txt / package.json
   / composer.json auto install, then run
@@ -31,6 +41,10 @@ PORT / PANEL_PORT    web panel port        (default: 8080)
 PANEL_URL            public panel URL for /panel message (e.g. https://panel.domain.com)
 PANEL_HOST           server IP/host shown in /panel   (e.g. 1.2.3.4)
 MAX_UPLOAD_BYTES     default 20 MB (Telegram cloud bot download limit)
+AUTOFIX_BUDGET       AutoFix total time budget in seconds (default 50)
+AUTOFIX_API_KEY      optional — apni AI key (OpenAI-compatible). Env me na do to
+                     bot me /aikey <key> [base_url] [model] se bhi set kar sakte ho.
+OPENAI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY   optional AI providers
 
 Run
 ---
@@ -49,6 +63,8 @@ import signal
 import zipfile
 import tarfile
 import urllib.parse
+import urllib.request
+import urllib.error
 import random
 import string
 import shutil
@@ -63,6 +79,7 @@ import atexit
 import types
 import re
 import ast
+import difflib
 from contextlib import contextmanager
 
 from telegram import (
@@ -86,7 +103,7 @@ from telegram.ext import (
 # CONFIG
 # ==========================================================================
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8506734003:AAFFKQtUgbiPKS3Kg582HScn2f6jo_T52hQ")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "8506734003:AAGLTmNX9kUUjNIbRkM_7XMd_bWZNcCrslo")
 OWNER_ID = 8485798078
 BACKUP_CHANNEL_ID = -1004392151338
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -400,6 +417,16 @@ def list_user_files(user_id):
     with get_conn() as conn:
         return conn.execute("SELECT * FROM files WHERE user_id = ? ORDER BY uploaded_at DESC", (user_id,)).fetchall()
 
+# ✅ v4: MY FILES RULE — user ko sirf APPROVED files dikhti hain.
+# pending_review / rejected files admin approve karne tak My Files me nahi aati.
+VISIBLE_FILE_STATUSES = ("approved", "running", "stopped", "error")
+
+def list_visible_user_files(user_id):
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM files WHERE user_id = ? AND status IN ('approved','running','stopped','error') "
+            "ORDER BY uploaded_at DESC", (user_id,)).fetchall()
+
 def set_file_status(file_id, status):
     with get_conn() as conn:
         conn.execute("UPDATE files SET status = ? WHERE file_id = ?", (status, file_id))
@@ -677,29 +704,55 @@ def file_review_admin_inline(file_id):
         InlineKeyboardButton("Reject", callback_data=f"file_reject:{file_id}", style="danger", icon_custom_emoji_id="4958526153955476488"),
     ]])
 
+FILE_STATUS_META = {
+    "approved": ("▶️", "Ready"),
+    "running": ("🟢", "Running"),
+    "stopped": ("⏹️", "Stopped"),
+    "error": ("⚠️", "Error"),
+    "pending_review": ("⏳", "Pending"),
+    "rejected": ("❌", "Rejected"),
+}
+
+def _status_label(status):
+    icon, word = FILE_STATUS_META.get(status, ("📄", (status or "file").replace("_", " ").title()))
+    return f"{icon} {word}"
+
 def my_files_inline(files):
     kind_map = {"pending_review": "danger", "rejected": "danger", "approved": "primary",
                 "stopped": "primary", "running": "success", "error": "danger"}
     rows = []
-    for f in files:
+    for f in files[:25]:
         kind = kind_map.get(f["status"], "primary")
-        rows.append([InlineKeyboardButton(f["file_name"], callback_data=f"file_manage:{f['file_id']}", style=kind)])
+        icon, word = FILE_STATUS_META.get(f["status"], ("📄", ""))
+        label = f"{icon} {f['file_name']}" + (f" · {word}" if word else "")
+        rows.append([InlineKeyboardButton(label[:64], callback_data=f"file_manage:{f['file_id']}", style=kind)])
+    if len(files) > 25:
+        rows.append([InlineKeyboardButton(f"… +{len(files) - 25} more files", callback_data="noop", style="primary")])
     rows.append([InlineKeyboardButton("Back to Main Menu", callback_data="back_main", style="danger", icon_custom_emoji_id="5471937446368975982")])
     return InlineKeyboardMarkup(rows)
 
-def file_manage_inline(file_id, status):
+def file_manage_inline(file_id, status, admin=False, running=False):
     rows = []
-    if status == "running":
-        rows.append([InlineKeyboardButton("Stop", callback_data=f"file_stop:{file_id}", style="danger", icon_custom_emoji_id="4958526153955476488")])
+    if status == "pending_review" and admin:
+        rows.append([
+            InlineKeyboardButton("✅ Approve & Run", callback_data=f"file_approve:{file_id}", style="success", icon_custom_emoji_id="6053056504431387487"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"file_reject:{file_id}", style="danger", icon_custom_emoji_id="4958526153955476488"),
+        ])
+    if running or status == "running":
+        rows.append([InlineKeyboardButton("⏹ Stop", callback_data=f"file_stop:{file_id}", style="danger", icon_custom_emoji_id="4958526153955476488")])
     else:
-        rows.append([InlineKeyboardButton("Run the File", callback_data=f"file_run:{file_id}", style="success", icon_custom_emoji_id="5429405838345265327")])
+        rows.append([InlineKeyboardButton("▶️ Run the File", callback_data=f"file_run:{file_id}", style="success", icon_custom_emoji_id="5429405838345265327")])
     rows.append([
-        InlineKeyboardButton("Restart", callback_data=f"file_restart:{file_id}", style="primary", icon_custom_emoji_id="5373310679241466020"),
-        InlineKeyboardButton("Logs", callback_data=f"file_logs:{file_id}", style="primary", icon_custom_emoji_id="6034969813032374911"),
+        InlineKeyboardButton("🔄 Restart", callback_data=f"file_restart:{file_id}", style="primary", icon_custom_emoji_id="5373310679241466020"),
+        InlineKeyboardButton("📋 Logs", callback_data=f"file_logs:{file_id}", style="primary", icon_custom_emoji_id="6034969813032374911"),
     ])
-    rows.append([InlineKeyboardButton("Install Pkg", callback_data=f"file_pkg:{file_id}", style="primary", icon_custom_emoji_id="5341715473882955310")])
-    rows.append([InlineKeyboardButton("Delete File", callback_data=f"file_delete:{file_id}", style="danger", icon_custom_emoji_id="6129486856212979482")])
-    rows.append([InlineKeyboardButton("Back", callback_data="my_files", style="primary", icon_custom_emoji_id="5471937446368975982")])
+    rows.append([InlineKeyboardButton("🤖 AutoFix & Run", callback_data=f"file_autofix:{file_id}", style="success", icon_custom_emoji_id="4958489311726011319")])
+    rows.append([
+        InlineKeyboardButton("⚙️ Install Pkg", callback_data=f"file_pkg:{file_id}", style="primary", icon_custom_emoji_id="5341715473882955310"),
+        InlineKeyboardButton("⬇️ Download File", callback_data=f"file_download:{file_id}", style="primary", icon_custom_emoji_id="6055426832457535531"),
+    ])
+    rows.append([InlineKeyboardButton("🗑 Delete File", callback_data=f"file_delete:{file_id}", style="danger", icon_custom_emoji_id="6129486856212979482")])
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="my_files", style="primary", icon_custom_emoji_id="5471937446368975982")])
     return InlineKeyboardMarkup(rows)
 
 def contact_reply_inline(user_id):
@@ -1291,6 +1344,386 @@ def repair_python_deps(file_id, log_text, py=None):
     return actions
 
 
+# ==========================================================================
+# v4 — AI AUTO-FIX ENGINE  ("AutoFix & Run" button)
+# ==========================================================================
+
+AUTOFIX_TIMEOUT = int(os.environ.get("AUTOFIX_TIMEOUT", "40"))
+AUTOFIX_MAX_CODE_CHARS = int(os.environ.get("AUTOFIX_MAX_CODE_CHARS", "40000"))
+AUTOFIX_FREE_URL = "https://text.pollinations.ai/openai"
+AUTOFIX_DEFAULT_MODEL = os.environ.get("AUTOFIX_MODEL", "openai-fast")
+AUTOFIX_RATELIMIT_WAIT = int(os.environ.get("AUTOFIX_RATELIMIT_WAIT", "45"))
+AUTOFIX_BUDGET = int(os.environ.get("AUTOFIX_BUDGET", "50"))
+
+
+def _autofix_db_config():
+    try:
+        return ((get_setting("autofix_api_key") or "").strip(),
+                (get_setting("autofix_base_url") or "").strip(),
+                (get_setting("autofix_model") or "").strip())
+    except Exception:
+        return ("", "", "")
+
+
+def _autofix_providers():
+    """(url, key, model) list — pehle saved/env API keys, phir built-in free engine."""
+    provs = []
+    db_key, db_base, db_model = _autofix_db_config()
+    if db_key:
+        base = (db_base or "https://api.openai.com/v1").rstrip("/")
+        provs.append((base + "/chat/completions", db_key, db_model or "gpt-4o-mini"))
+    key = (os.environ.get("AUTOFIX_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+    if key:
+        base = (os.environ.get("AUTOFIX_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
+                or "https://api.openai.com/v1").rstrip("/")
+        provs.append((base + "/chat/completions", key,
+                      os.environ.get("AUTOFIX_MODEL") or "gpt-4o-mini"))
+    for env_key, url, model_env, model_def in (
+        ("GROQ_API_KEY", "https://api.groq.com/openai/v1/chat/completions", "GROQ_MODEL", "llama-3.3-70b-versatile"),
+        ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_MODEL", "openai/gpt-4o-mini"),
+    ):
+        k = (os.environ.get(env_key) or "").strip()
+        if k:
+            provs.append((url, k, os.environ.get(model_env) or model_def))
+    # built-in free engine — koi key nahi chahiye
+    provs.append((AUTOFIX_FREE_URL, "", AUTOFIX_DEFAULT_MODEL))
+    return provs
+
+
+def _post_chat(url, key, model, messages, timeout, deadline=None):
+    payload = json.dumps({"model": model, "messages": messages, "temperature": 0.2}).encode("utf-8")
+    headers = {"Content-Type": "application/json", "User-Agent": "RDX-Hosting-AutoFix/4.0"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    if deadline is None:
+        deadline = time.time() + timeout
+    attempt = 0
+    raw = ""
+    while True:
+        attempt += 1
+        remaining = deadline - time.time()
+        if attempt > 1 and remaining < 4:
+            raise TimeoutError("autofix time budget khatam")
+        req_timeout = max(6, min(timeout, int(max(remaining, 6))))
+        # cache-buster — CDN pe cached purana error response avoid karne ke liye
+        sep = "&" if "?" in url else "?"
+        req_url = f"{url}{sep}_cb={int(time.time() * 1000)}{attempt}"
+        req = urllib.request.Request(req_url, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+                raw = resp.read().decode("utf-8", "replace")
+            break
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            low = body.lower()
+            limited = (e.code in (402, 429) or "free_limit" in low
+                       or "rate limit" in low or "retry after" in low)
+            if limited and attempt <= 2:
+                wait = 15
+                m = re.search(r"retry after\s*(\d+)", low)
+                if m:
+                    wait = int(m.group(1)) + 1
+                wait = max(3, min(wait, AUTOFIX_RATELIMIT_WAIT))
+                rem = deadline - time.time()
+                if rem < 8:
+                    raise TimeoutError("rate-limited, time budget khatam")
+                time.sleep(min(wait, rem - 4))
+                continue
+            if e.code == 400 and "invalid model" in low and attempt <= 4:
+                # free endpoint ka alias resolver kabhi-kabhi flaky hota hai — retry
+                time.sleep(1.5)
+                continue
+            raise RuntimeError(f"HTTP {e.code}: {body[:120]}")
+        except Exception:
+            if attempt == 1:
+                time.sleep(2)
+                continue
+            raise
+    data = json.loads(raw)
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    msg = choices[0].get("message") or {}
+    return (msg.get("content") or "").strip()
+
+
+def _clean_ai_code(reply):
+    text = (reply or "").strip()
+    if not text:
+        return ""
+    if "```" in text:
+        blocks = re.findall(r"```[A-Za-z0-9_+.-]*\s*\n(.*?)```", text, flags=re.S)
+        if blocks:
+            text = max(blocks, key=len).strip()
+    return text
+
+
+def _syntax_check_source(path, code):
+    """Fixed code run karne se pehle syntax verify — galat code save nahi hota."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".py":
+        try:
+            ast.parse(code)
+            return True, ""
+        except SyntaxError as e:
+            return False, f"Python syntax error line {e.lineno}: {e.msg}"
+    if ext in (".js", ".mjs", ".cjs", ".ts", ".mts"):
+        node = shutil.which("node")
+        if not node:
+            return True, ""
+        tmp = path + ".syntaxcheck" + (".mjs" if ext in (".mjs", ".mts") else ".js")
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(code)
+            res = subprocess.run([node, "--check", tmp], capture_output=True, text=True, timeout=30)
+            if res.returncode != 0:
+                return False, (res.stderr or res.stdout or "JS syntax error")[-300:]
+            return True, ""
+        except Exception:
+            return True, ""
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    if ext == ".php":
+        php = shutil.which("php")
+        if not php:
+            return True, ""
+        tmp = path + ".syntaxcheck.php"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(code)
+            res = subprocess.run([php, "-l", tmp], capture_output=True, text=True, timeout=30)
+            if res.returncode != 0:
+                return False, ((res.stdout or "") + (res.stderr or ""))[-300:]
+            return True, ""
+        except Exception:
+            return True, ""
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return True, ""
+
+
+def _ai_fix_source(file_name, code, error_log):
+    """Error log + source -> AI -> fixed full source. Returns (new_code|None, note)."""
+    if not (code or "").strip():
+        return None, "source file empty"
+    err_tail = (error_log or "No error log available.")[-1600:]
+    sys_prompt = (
+        "You are an expert software engineer who fixes broken code. "
+        "You get a source file and its runtime error log. "
+        "Reply with ONLY the complete corrected file content — no explanation, no markdown fences. "
+        "Keep every existing feature and the same behaviour, fix the error so it runs."
+    )
+    user_prompt = (
+        f"File: {file_name}\n\n### ERROR LOG ###\n{err_tail}\n\n"
+        f"### CURRENT FILE ###\n{code[:AUTOFIX_MAX_CODE_CHARS]}"
+    )
+    messages = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}]
+    notes = []
+    deadline = time.time() + AUTOFIX_BUDGET
+    for url, key, model in _autofix_providers():
+        host = urllib.parse.urlparse(url).netloc or url
+        remaining = deadline - time.time()
+        if remaining < 5:
+            notes.append("time budget khatam")
+            break
+        try:
+            reply = _post_chat(url, key, model, messages,
+                               int(min(AUTOFIX_TIMEOUT, max(8, remaining))), deadline)
+        except Exception as e:
+            notes.append(f"{host}: {type(e).__name__}")
+            continue
+        fixed = _clean_ai_code(reply)
+        if fixed and fixed != code and len(fixed) > 10:
+            return fixed, f"AI ({host})"
+        notes.append(f"{host}: empty reply")
+    return None, "; ".join(notes[-3:]) or "AI engine busy"
+
+
+def _rule_based_fix(entry, src, log_text):
+    """No-AI fallback: traceback padh ke common Python errors khud theek karo.
+    Returns (new_src|None, note)."""
+    if os.path.splitext(entry)[1].lower() != ".py":
+        return None, ""
+    log = log_text or ""
+    changed = False
+    notes = []
+
+    # 1) tabs → 4 spaces (TabError / mixed indentation)
+    if "\t" in src and any(k in log for k in ("TabError", "IndentationError", "unexpected indent")):
+        src = src.replace("\t", "    ")
+        changed = True
+        notes.append("tabs → 4 spaces")
+
+    # 2) python2 print statements:  print "hi"  →  print("hi")
+    src2 = re.sub(r"^(\s*)print\s+(?!\()(.+?)\s*$",
+                  lambda m: f"{m.group(1)}print({m.group(2)})", src, flags=re.M)
+    if src2 != src:
+        src, changed = src2, True
+        notes.append("print() fix")
+
+    # 3) syntax/indent error on a specific line
+    m = re.search(r'line (\d+)', log)
+    if m and any(k in log for k in ("SyntaxError", "IndentationError", "TabError")):
+        ln = int(m.group(1)) - 1
+        lines = src.splitlines(keepends=True)
+        if 0 <= ln < len(lines):
+            raw = lines[ln]
+            stripped = raw.strip()
+            indent = raw[:len(raw) - len(raw.lstrip())]
+            if stripped:
+                if "expected ':'" in log and not stripped.endswith(":"):
+                    lines[ln] = indent + stripped + ":\n"
+                    src, changed = "".join(lines), True
+                    notes.append("':' add kiya")
+                elif "expected an indented block" in log:
+                    prev = ""
+                    for j in range(ln - 1, -1, -1):
+                        if lines[j].strip():
+                            prev = lines[j][:len(lines[j]) - len(lines[j].lstrip())]
+                            break
+                    lines[ln] = prev + "    " + stripped + "\n"
+                    src, changed = "".join(lines), True
+                    notes.append("indent block fix")
+                elif "unexpected indent" in log:
+                    prev = ""
+                    for j in range(ln - 1, -1, -1):
+                        if lines[j].strip():
+                            prev = lines[j][:len(lines[j]) - len(lines[j].lstrip())]
+                            break
+                    lines[ln] = prev + stripped + "\n"
+                    src, changed = "".join(lines), True
+                    notes.append("indent fix")
+
+    # 4) NameError — JS-style booleans ya typo
+    m = re.search(r"NameError: name '([A-Za-z_][A-Za-z0-9_]*)' is not defined", log)
+    if m:
+        name = m.group(1)
+        repl = {"true": "True", "false": "False", "null": "None",
+                "nil": "None", "undefined": "None"}.get(name.lower())
+        if repl:
+            src2 = re.sub(rf"\b{re.escape(name)}\b", repl, src)
+            if src2 != src:
+                src, changed = src2, True
+                notes.append(f"{name} → {repl}")
+        else:
+            cands = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", src))
+            best = difflib.get_close_matches(name, sorted(cands), n=1, cutoff=0.85)
+            if best and best[0] != name:
+                src2 = re.sub(rf"\b{re.escape(name)}\b", best[0], src)
+                if src2 != src:
+                    src, changed = src2, True
+                    notes.append(f"{name} → {best[0]}")
+
+    if changed:
+        ok, err = _syntax_check_source(entry, src)
+        if ok:
+            return src, "rule-fix: " + ", ".join(notes)
+        return None, "rule-fix syntax fail — " + err
+    return None, ""
+
+
+def _backup_source(entry):
+    bak = entry + ".autofix.bak"
+    try:
+        if not os.path.exists(bak) and os.path.isfile(entry):
+            shutil.copy2(entry, bak)
+    except Exception:
+        pass
+
+
+def autofix_file(file_id, err_log=None):
+    """AutoFix & Run: deps repair -> AI code fix -> syntax verify -> write -> run.
+    Returns (ok, lines)."""
+    row = get_file(file_id)
+    if row is None:
+        return False, ["❌ File not found."]
+    entry = row["entry_file"] or ""
+    if not (entry and os.path.isfile(entry)):
+        cand = os.path.join(_file_dir(file_id), os.path.basename(row["file_name"] or ""))
+        entry = cand if os.path.isfile(cand) else ""
+    if not entry:
+        return False, ["❌ Source file missing — dobara upload karo."]
+    try:
+        with open(entry, "r", encoding="utf-8", errors="replace") as fh:
+            src = fh.read()
+    except Exception as e:
+        return False, [f"❌ Source read failed: {e}"]
+    if not src.strip():
+        return False, ["❌ Source file empty hai."]
+    ext = os.path.splitext(entry)[1].lower()
+    log_text = err_log if err_log is not None else read_hosted_logs(file_id, 4000)
+    lines = []
+
+    # 1) dependency repair (fast, no AI needed)
+    if ext == ".py":
+        try:
+            dep_actions = repair_python_deps(file_id, log_text)
+        except Exception:
+            dep_actions = []
+        if dep_actions:
+            lines.append("📦 " + "; ".join(dep_actions[:3]))
+
+    # 2) code fix — pehle fast rule-based, phir AI
+    new_code, note = _rule_based_fix(entry, src, log_text)
+    if not new_code:
+        new_code, note = _ai_fix_source(os.path.basename(entry), src, log_text)
+    if new_code:
+        ok_syn, syn_err = _syntax_check_source(entry, new_code)
+        if not ok_syn:
+            retry_code, _ = _ai_fix_source(
+                os.path.basename(entry), src,
+                (log_text + f"\n\nPrevious attempt failed validation: {syn_err}").strip())
+            if retry_code and _syntax_check_source(entry, retry_code)[0]:
+                new_code = retry_code
+            else:
+                new_code = None
+                note = f"syntax check failed: {syn_err}"
+    if new_code:
+        try:
+            _backup_source(entry)
+            with open(entry, "w", encoding="utf-8") as fh:
+                fh.write(new_code)
+            lines.append(f"🤖 Fix applied ({note}) → {os.path.basename(entry)}")
+        except Exception as e:
+            return False, [f"❌ Fixed code save nahi hua: {e}"]
+        try:
+            with open(_log_path(file_id), "ab") as fh:
+                fh.write(f"\n[autofix] fix applied ({note})\n".encode())
+        except Exception:
+            pass
+    else:
+        lines.append(f"🤖 Code fix skip — {note or 'koi fixable error nahi mila'}")
+
+    # 3) deps after fix + run
+    try:
+        work_dir = row["work_dir"] or _file_dir(file_id)
+        if ext == ".py":
+            for n in auto_install_deps(file_id, work_dir):
+                lines.append("📦 " + n)
+    except Exception:
+        pass
+    try:
+        stop_hosted_process(file_id)
+    except Exception:
+        pass
+    started, msg = start_hosted_process(file_id, entry)
+    if started:
+        lines.append("🟢 " + msg.replace("\n", " ")[:150])
+        return True, lines
+    lines.append("⚠️ " + (msg.split("\n")[0] or "run failed")[:220])
+    return False, lines
+
+
 def ensure_python_env(file_id, work_dir):
     exe = _venv_python(file_id)
     notes = []
@@ -1632,11 +2065,15 @@ Please read all terms and conditions carefully before using our VPS Hosting Serv
 Thank you ❤️"""
 
 UPLOAD_PROMPT = (
-    "📤 Upload a File\n\n"
-    "Send Me Any Type Of Code I Am Automatically Host it\n\n"
-    "Send me your project files, and we will help you deploy them on a "
-    "VPS Hosting environment.\n\n"
-    "— VPS Hosting Service"
+    "╭━━━━━━━━━━━━━━━━━━━━╮\n"
+    "   📤  𝐔𝐏𝐋𝐎𝐀𝐃 𝐀 𝐅𝐈𝐋𝐄\n"
+    "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
+    "📁  Send any code file — .py .js .ts .php .sh .go .java .c .cpp\n"
+    "     ya poora ZIP project bhi chalega.\n\n"
+    "⚡  Dependencies khud install hongi aur code auto-run hoga.\n"
+    "🛡️  Admin approve karte hi file 𝐌𝐲 𝐅𝐢𝐥𝐞𝐬 me aa jayegi.\n"
+    "🤖  Error aaye to ek tap me 𝐀𝐮𝐭𝐨𝐅𝐢𝐱 & 𝐑𝐮𝐧.\n\n"
+    "👇  File bhejo — baaki hum sambhal lenge."
 )
 
 async def start_cmd(update, context):
@@ -1655,13 +2092,15 @@ async def start_cmd(update, context):
         except Exception:
             pass
     caption = (
-        f"𝐇𝐄𝐘, {user.first_name} 👋\n"
-        f"𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐑𝐃𝐗 𝐇𝐎𝐒𝐓𝐈𝐍𝐆 𝐁𝐎𝐓 ❤️\n\n"
-        f"╔════════════════╗\n"
-        f"║ 🔥 𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐑𝐃𝐗— 𝐁𝐎𝐓 🔥\n"
-        f"╠════════════════╣\n"
-        f"║ 💎 𝐏𝐀𝐈𝐃 𝐁𝐎𝐓 𝐀𝐍𝐃 𝐔𝐍𝐋𝐈𝐌𝐈𝐓𝐄𝐃\n"
-        f"╚════════════════╝"
+        f"╭━━━━━━━━━━━━━━━━━━━━╮\n"
+        f"   👋  𝐇𝐄𝐘, {user.first_name}\n"
+        f"╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
+        f"🔥  𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐑𝐃𝐗 𝐇𝐎𝐒𝐓𝐈𝐍𝐆 𝐁𝐎𝐓\n\n"
+        f"💎  Any code — Python · JS · PHP · Go · C++ · ZIP\n"
+        f"⚡  One-tap Run · Stop · Restart · Logs\n"
+        f"🤖  AI AutoFix — error aaye to ek tap me fix & run\n"
+        f"🛡️  Admin-approved files · safe & clean\n\n"
+        f"👇  Menu se shuru karo."
     )
     text, entities = render_premium(caption)
     kb = main_reply_menu(is_admin(user.id))
@@ -1674,7 +2113,7 @@ async def start_cmd(update, context):
     context.user_data["main_message_id"] = sent.message_id
 
 async def upload_prompt_cmd(update, context):
-    await update.message.reply_text(UPLOAD_PROMPT)
+    await reply_premium(update.message, UPLOAD_PROMPT)
 
 async def profile_cmd(update, context):
     tg_user = update.effective_user
@@ -1686,19 +2125,26 @@ async def profile_cmd(update, context):
     premium_str = f"Active — expires in {human_time_left(user['premium_until'])}" if premium_active else "Not Active"
     file_count = count_user_hosted_files(user["user_id"])
     text = (
-        "𝐏ʀᴏғɪʟᴇ\n"
-        "╭━━━━━━━━━━━━━━━━━━━━╮\n👤 My Profile 👤\n╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
-        f"👤 Name: {tg_user.first_name}\n🆔 User ID: {user['user_id']}\n\n"
-        f"💰 Premium: {premium_str}\n\nTotal Files: {file_count}\n\n"
-        "🪪 Buy Premium and enjoy your packages!"
+        "╭━━━━━━━━━━━━━━━━━━━━╮\n"
+        "   👤  𝐌𝐘 𝐏𝐑𝐎𝐅𝐈𝐋𝐄\n"
+        "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
+        f"👤  Name      : {tg_user.first_name}\n"
+        f"🆔  User ID   : {user['user_id']}\n"
+        f"💰  Premium   : {premium_str}\n"
+        f"📁  My Files  : {file_count}\n\n"
+        "👇  Premium plans dekhne ke liye button dabao."
     )
     rendered, entities = render_premium(text)
     await update.message.reply_text(rendered, entities=entities, reply_markup=profile_inline())
 
 PLANS_TEXT = (
-    "╭━━━━━━━━━━━━━━━━━━━━╮\n🪪 𝐏𝐋𝐀𝐍 𝐏𝐀𝐂𝐊𝐆𝐄𝐒 🪪\n╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
-    "💰 Select Package For Use 💰\n\n⚡ Fast & Secure ⚡\n🔒 Admin Approval Required 🔒\n\n"
-    "👇 Choose Package 👇"
+    "╭━━━━━━━━━━━━━━━━━━━━╮\n"
+    "   👑  𝐏𝐑𝐄𝐌𝐈𝐔𝐌 𝐏𝐋𝐀𝐍𝐒\n"
+    "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
+    "💎  Unlimited files · No expiry · Priority hosting\n"
+    "⚡  Fast setup · Premium support\n"
+    "🔒  Secure payment · Admin verified\n\n"
+    "👇  Apna plan choose karo."
 )
 
 async def plans_cmd(update, context):
@@ -1871,8 +2317,18 @@ async def maybe_handle_file_upload(update, context):
         return True
 
     kind = "ZIP / project" if _is_archive(name) else (os.path.splitext(name)[1].lstrip(".").upper() or "file")
-    caption = (f"🧾 New File Upload — Review Required\n\n👤 {user.first_name}\n🆔 {user.id}\n"
-               f"📄 {name}\n🧩 Type: {kind}\n💎 Premium: {'Yes' if premium else 'No'}")
+    caption = (
+        "╭━━━━━━━━━━━━━━━━━━━━╮\n"
+        "   🧾  𝐍𝐄𝐖  𝐅𝐈𝐋𝐄  𝐔𝐏𝐋𝐎𝐀𝐃\n"
+        "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
+        f"👤  User     : {user.first_name}\n"
+        f"🆔  User ID  : {user.id}\n"
+        f"📄  File     : {name}\n"
+        f"🧩  Type     : {kind}\n"
+        f"💎  Premium  : {'Yes' if premium else 'No'}\n"
+        f"🆔  File ID  : #{file_row_id}\n\n"
+        "👇  Approve karne ke baad hi user ki 𝐌𝐲 𝐅𝐢𝐥𝐞𝐬 me dikhegi."
+    )
     for admin in list_admins():
         try:
             await context.bot.forward_message(admin["user_id"], update.effective_chat.id, update.message.message_id)
@@ -1880,9 +2336,13 @@ async def maybe_handle_file_upload(update, context):
                                            reply_markup=file_review_admin_inline(file_row_id))
         except Exception:
             pass
-    await update.message.reply_text(
-        "✅ File received — admin review ke baad auto-run hoga.\n"
-        "🧩 Python / JS / TS / PHP / SH / Perl / Ruby / Go / Java / C / C++ / ZIP sab supported.")
+    await reply_premium(update.message,
+        "✅ 𝐅𝐈𝐋𝐄  𝐑𝐄𝐂𝐄𝐈𝐕𝐄𝐃\n\n"
+        f"📄  {name}\n"
+        f"🆔  File ID: #{file_row_id}\n"
+        "⏳  Admin approval ka wait hai.\n\n"
+        "🛡️  Approve hone ke baad file 𝐌𝐲 𝐅𝐢𝐥𝐞𝐬 me dikhegi —\n"
+        "     tab Run · Stop · Restart · Logs · AutoFix sab available honge.")
     return True
 
 
@@ -1918,11 +2378,21 @@ async def file_approve_callback(update, context):
     notes_txt = ("\n" + "\n".join(f"• {n}" for n in notes[:6])) if notes else ""
     status_line = (f"✅ APPROVED — 🟢 RUNNING ({entry_name})" if started
                    else f"✅ APPROVED — {start_msg}")
-    await safe_edit_text(query, f"{base_text}\n\n{status_line}{notes_txt}"[:3500])
+    fresh_status = (get_file(file_id) or file_row)["status"]
+    await safe_edit_text(query, f"{base_text}\n\n{status_line}{notes_txt}"[:3500],
+                         reply_markup=file_manage_inline(file_id, fresh_status,
+                                                         admin=True,
+                                                         running=is_running(file_id)))
     try:
-        await context.bot.send_message(file_row["user_id"],
+        await context.bot.send_message(
+            file_row["user_id"],
             f"✅ Your file '{file_row['file_name']}' has been approved!\n"
-            + (f"🟢 Running: {entry_name}" if started else f"⚠️ Could not start: {start_msg}"))
+            + (f"🟢 Running: {entry_name}" if started else f"⚠️ Could not start: {start_msg}")
+            + "\n\n📁 File ab 𝐌𝐲 𝐅𝐢𝐥𝐞𝐬 me dikh rahi hai — Run / Stop / Logs / AutoFix wahan se.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("📁 Open My Files", callback_data="my_files", style="primary"),
+                InlineKeyboardButton("📋 Logs", callback_data=f"file_logs:{file_id}", style="primary"),
+            ]]))
     except Exception:
         pass
 
@@ -1946,23 +2416,73 @@ async def file_reject_callback(update, context):
         pass
 
 
+MY_FILES_EMPTY = (
+    "╭━━━━━━━━━━━━━━━━━━━━╮\n"
+    "   📁  𝐌𝐘 𝐅𝐈𝐋𝐄𝐒\n"
+    "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
+    "📭  No files yet.\n\n"
+    "ℹ️  Upload ke baad file tabhi yahan dikhti hai jab\n"
+    "     admin approve kar de."
+)
+
+
+def _my_files_header(files):
+    running = sum(1 for f in files if f["status"] == "running")
+    return (
+        "╭━━━━━━━━━━━━━━━━━━━━╮\n"
+        "   📁  𝐌𝐘 𝐅𝐈𝐋𝐄𝐒\n"
+        "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
+        f"📄  Total: {len(files)}   ·   🟢 Running: {running}\n\n"
+        "👇  File select karo — Run / Stop / Restart / Logs / AutoFix / Download"
+    )
+
+
 async def my_files_cmd(update, context):
     user = update.effective_user
-    files = list_user_files(user.id)
+    # ✅ v4: sirf approved files — pending/rejected My Files me nahi aati
+    files = list_visible_user_files(user.id)
     if not files:
-        await reply_premium(update.message, "📁 You haven't uploaded any files yet.")
+        await reply_premium(update.message, MY_FILES_EMPTY)
         return
-    await reply_premium(update.message, "📁 Your Files", reply_markup=my_files_inline(files))
+    await reply_premium(update.message, _my_files_header(files), reply_markup=my_files_inline(files))
 
 
 async def my_files_back_callback(update, context):
     query = update.callback_query
     await query.answer()
-    files = list_user_files(update.effective_user.id)
+    files = list_visible_user_files(update.effective_user.id)
     if not files:
-        await safe_edit_text(query, "📁 You haven't uploaded any files yet.")
+        await safe_edit_text(query, MY_FILES_EMPTY)
         return
-    await safe_edit_text(query, "📁 Your Files", reply_markup=my_files_inline(files))
+    await safe_edit_text(query, _my_files_header(files), reply_markup=my_files_inline(files))
+
+
+async def noop_callback(update, context):
+    await update.callback_query.answer()
+
+
+def _file_card_text(file_row):
+    icon, word = FILE_STATUS_META.get(file_row["status"], ("📄", str(file_row["status"])))
+    entry = file_row["entry_file"] or ""
+    uploaded = time.strftime("%d %b %Y · %I:%M %p", time.localtime(file_row["uploaded_at"] or 0))
+    exp = file_row["expires_at"] or 0
+    exp_txt = human_time_left(exp) if exp else "Never (Premium)"
+    lines = [
+        "╭━━━━━━━━━━━━━━━━━━━━╮",
+        "   📄  𝐅𝐈𝐋𝐄  𝐃𝐄𝐓𝐀𝐈𝐋𝐒",
+        "╰━━━━━━━━━━━━━━━━━━━━╯",
+        "",
+        f"📁  Name     : {file_row['file_name']}",
+        f"🆔  File ID  : #{file_row['file_id']}",
+        f"{icon}  Status   : {word}",
+    ]
+    if entry:
+        lines.append(f"▶️  Entry    : {os.path.basename(entry)}")
+    lines.append(f"📅  Uploaded : {uploaded}")
+    lines.append(f"⏳  Expiry   : {exp_txt}")
+    lines.append("")
+    lines.append("🤖  Error aaye to 𝐀𝐮𝐭𝐨𝐅𝐢𝐱 & 𝐑𝐮𝐧 dabao — AI code theek karke chala dega.")
+    return "\n".join(lines)
 
 
 async def file_manage_callback(update, context):
@@ -1970,13 +2490,95 @@ async def file_manage_callback(update, context):
     await query.answer()
     file_id = int(query.data.split(":")[1])
     file_row = get_file(file_id)
+    if file_row is None:
+        await query.answer("Not found.", show_alert=True)
+        return
+    is_own = file_row["user_id"] == update.effective_user.id
+    is_adm = is_admin(update.effective_user.id)
+    if not is_own and not is_adm:
+        await query.answer("Not found.", show_alert=True)
+        return
+    await safe_edit_text(
+        query, _file_card_text(file_row),
+        reply_markup=file_manage_inline(file_id, file_row["status"], admin=is_adm,
+                                        running=is_running(file_id)))
+
+
+async def file_autofix_callback(update, context):
+    query = update.callback_query
+    file_id = int(query.data.split(":")[1])
+    file_row = get_file(file_id)
+    if file_row is None or (file_row["user_id"] != update.effective_user.id
+                            and not is_admin(update.effective_user.id)):
+        await query.answer("Not found.", show_alert=True)
+        return
+    await query.answer("🤖 AutoFix started — 40-50s me ready…")
+    await safe_edit_text(
+        query,
+        f"🤖  𝐀𝐮𝐭𝐨𝐅𝐢𝐱  &  𝐑𝐮𝐧\n\n📄  {html_lib.escape(file_row['file_name'])}\n\n"
+        "⏳  Error log padh ke AI code theek kar raha hai…\n"
+        "     (~40-50 seconds) Thoda ruko.",
+        parse_mode="HTML")
+    # source ensure — local file missing ho to download
+    try:
+        local = os.path.join(_file_dir(file_id), os.path.basename(file_row["file_name"] or ""))
+        entry = file_row["entry_file"] or ""
+        if not (entry and os.path.isfile(entry)) and not os.path.isfile(local):
+            lp = await download_hosted_file(context, file_row)
+            if not entry:
+                await asyncio.to_thread(prepare_workspace, file_id, lp)
+    except Exception as e:
+        await safe_edit_text(query, f"❌ AutoFix failed: {html_lib.escape(str(e))}", parse_mode="HTML")
+        return
+    try:
+        if file_row["status"] == "pending_review" and is_admin(update.effective_user.id):
+            set_file_status(file_id, "approved")
+        ok, lines = await asyncio.to_thread(autofix_file, file_id)
+    except Exception as e:
+        ok, lines = False, [f"❌ AutoFix error: {e}"]
+    fresh = get_file(file_id) or file_row
+    head = "✅  𝐀𝐮𝐭𝐨𝐅𝐢𝐱  𝐂𝐎𝐌𝐏𝐋𝐄𝐓𝐄" if ok else "⚠️  𝐀𝐮𝐭𝐨𝐅𝐢𝐱  𝐑𝐄𝐒𝐔𝐋𝐓"
+    body = "\n".join("• " + l for l in lines[-8:])
+    text = f"{head}\n\n📄  {html_lib.escape(fresh['file_name'])}\n{html_lib.escape(body)}"[:3800]
+    try:
+        await safe_edit_text(
+            query, text, parse_mode="HTML",
+            reply_markup=file_manage_inline(file_id, fresh["status"],
+                                            admin=is_admin(update.effective_user.id),
+                                            running=is_running(file_id)))
+    except Exception:
+        await query.message.reply_text(text, parse_mode="HTML")
+
+
+async def file_download_callback(update, context):
+    query = update.callback_query
+    file_id = int(query.data.split(":")[1])
+    file_row = get_file(file_id)
     if file_row is None or file_row["user_id"] != update.effective_user.id:
         await query.answer("Not found.", show_alert=True)
         return
+    await query.answer("📥 File bhej raha hoon…")
+    local = ""
     entry = file_row["entry_file"] or ""
-    extra = f"\n▶️ Entry: {os.path.basename(entry)}" if entry else ""
-    await safe_edit_text(query, f"📄 {file_row['file_name']}\nStatus: {file_row['status']}{extra}",
-                         reply_markup=file_manage_inline(file_id, file_row["status"]))
+    if entry and os.path.isfile(entry):
+        local = entry
+    if not local:
+        cand = os.path.join(_file_dir(file_id), os.path.basename(file_row["file_name"] or ""))
+        if os.path.isfile(cand):
+            local = cand
+    if not local:
+        try:
+            local = await download_hosted_file(context, file_row)
+        except Exception as e:
+            await query.message.reply_text(f"❌ Download failed: {e}")
+            return
+    try:
+        with open(local, "rb") as fh:
+            await query.message.reply_document(
+                document=fh, filename=os.path.basename(local),
+                caption=f"📥  {file_row['file_name']}\n🆔  File ID: #{file_id}")
+    except Exception as e:
+        await query.message.reply_text(f"❌ Download failed: {e}")
 
 
 async def _ensure_and_start(context, file_id, file_row):
@@ -2005,8 +2607,11 @@ async def file_run_callback(update, context):
         started, msg = False, f"❌ {e}"
     if not started:
         set_file_status(file_id, "error")
-    await safe_edit_text(query, f"📄 {file_row['file_name']}\n{msg}",
-                         reply_markup=file_manage_inline(file_id, get_file(file_id)["status"]))
+    await safe_edit_text(
+        query, f"📄 {file_row['file_name']}\n{msg}",
+        reply_markup=file_manage_inline(file_id, get_file(file_id)["status"],
+                                        admin=is_admin(update.effective_user.id),
+                                        running=is_running(file_id)))
 
 
 async def file_stop_callback(update, context):
@@ -2019,8 +2624,9 @@ async def file_stop_callback(update, context):
         return
     _, msg = stop_hosted_process(file_id)
     await query.answer(msg, show_alert=True)
-    await safe_edit_text(query, f"📄 {file_row['file_name']}\nStatus: stopped",
-                         reply_markup=file_manage_inline(file_id, "stopped"))
+    await safe_edit_text(query, f"📄 {file_row['file_name']}\n⏹️ Status: stopped",
+                         reply_markup=file_manage_inline(file_id, "stopped",
+                                                         admin=is_admin(update.effective_user.id)))
 
 
 async def file_restart_callback(update, context):
@@ -2038,8 +2644,11 @@ async def file_restart_callback(update, context):
         started, msg = False, f"❌ {e}"
     if not started:
         set_file_status(file_id, "error")
-    await safe_edit_text(query, f"📄 {file_row['file_name']}\n{msg}",
-                         reply_markup=file_manage_inline(file_id, get_file(file_id)["status"]))
+    await safe_edit_text(
+        query, f"📄 {file_row['file_name']}\n{msg}",
+        reply_markup=file_manage_inline(file_id, get_file(file_id)["status"],
+                                        admin=is_admin(update.effective_user.id),
+                                        running=is_running(file_id)))
 
 
 async def file_logs_callback(update, context):
@@ -2096,11 +2705,11 @@ async def file_delete_callback(update, context):
     if not is_premium(update.effective_user.id):
         reset_free_file_used(update.effective_user.id)
     await query.answer("🗑️ File deleted.", show_alert=True)
-    files = list_user_files(update.effective_user.id)
+    files = list_visible_user_files(update.effective_user.id)
     if not files:
-        await safe_edit_text(query, "📁 You haven't uploaded any files yet.")
+        await safe_edit_text(query, MY_FILES_EMPTY)
     else:
-        await safe_edit_text(query, "📁 Your Files", reply_markup=my_files_inline(files))
+        await safe_edit_text(query, _my_files_header(files), reply_markup=my_files_inline(files))
 
 
 # ---- contact ----
@@ -2662,20 +3271,24 @@ async def video_router(update, context):
 async def help_cmd(update, context):
     admin = is_admin(update.effective_user.id)
     text = (
-        "🤖 RDX HOSTING BOT — Commands\n\n"
+        "╭━━━━━━━━━━━━━━━━━━━━╮\n"
+        "   🤖  𝐇𝐄𝐋𝐏  &  𝐂𝐎𝐌𝐌𝐀𝐍𝐃𝐒\n"
+        "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
         "/start — main menu\n"
         "/upload — send your code file / zip\n"
-        "/files — your files (run/stop/logs/delete)\n"
+        "/files — your approved files\n"
         "/plans — premium plans\n"
         "/redeem <key> — redeem a key\n"
         "/profile — your profile\n"
         "/status — bot status\n"
         "/panel — web admin panel (admin)\n"
         "/cancel — cancel current input\n\n"
-        "Supported: Python, JS, TS, PHP, SH, Perl, Ruby, Go, Java, C/C++, ZIP projects."
+        "💡 Upload → admin approve → 𝐌𝐲 𝐅𝐢𝐥𝐞𝐬 me file\n"
+        "🤖 Error aaye to 𝐀𝐮𝐭𝐨𝐅𝐢𝐱 & 𝐑𝐮𝐧 dabao\n\n"
+        "🧩 Python · JS · TS · PHP · SH · Go · Java · C/C++ · ZIP"
     )
     if admin:
-        text += "\n\n👑 Admin: /admin, /broadcast, /ban, /key, /maint, /panelpass <new>"
+        text += "\n\n👑 Admin: /admin, /broadcast, /ban, /key, /maint, /panelpass <new>, /aikey"
     await reply_premium(update.message, text)
 
 
@@ -2692,10 +3305,13 @@ async def panel_cmd(update, context):
     url = panel_url()
     pw = panel_password()
     await reply_premium(update.message,
-        "🖥️ Web Admin Panel\n\n"
-        f"🔗 {url}\n"
-        f"🔑 Password: {pw}\n\n"
-        "Wahan se saare hosted bots run / stop / restart, logs, package install aur approvals handle kar sakte ho.\n"
+        "╭━━━━━━━━━━━━━━━━━━━━╮\n"
+        "   🖥️  𝐖𝐄𝐁 𝐀𝐃𝐌𝐈𝐍 𝐏𝐀𝐍𝐄𝐋\n"
+        "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
+        f"🔗  URL       : {url}\n"
+        f"🔑  Password  : {pw}\n\n"
+        "⚡  Run · Stop · Restart · Logs · AI AutoFix · Download\n"
+        "🛡️  Approve / Reject · Package install · Maintenance\n\n"
         "Password badalna ho: /panelpass <new>")
 
 
@@ -2708,6 +3324,39 @@ async def panelpass_cmd(update, context):
         return
     set_panel_password(context.args[0])
     await reply_premium(update.message, "✅ Panel password updated. Purane sessions logout ho gaye.")
+
+
+async def aikey_cmd(update, context):
+    if not is_admin(update.effective_user.id):
+        await reply_premium(update.message, "Admins only.")
+        return
+    args = context.args or []
+    if not args:
+        key, base, model = _autofix_db_config()
+        await reply_premium(update.message,
+            "╭━━━━━━━━━━━━━━━━━━━━╮\n"
+            "   🤖  𝐀𝐈  𝐀𝐮𝐭𝐨𝐅𝐢𝐱  𝐊𝐄𝐘\n"
+            "╰━━━━━━━━━━━━━━━━━━━━╯\n\n"
+            f"🔑  Key   : {'set ✅' if key else 'not set — built-in free engine'}\n"
+            f"🔗  Base  : {base or 'https://api.openai.com/v1'}\n"
+            f"🧠  Model : {model or 'gpt-4o-mini'}\n\n"
+            "Set:  /aikey <api_key> [base_url] [model]\n"
+            "Off:  /aikey off")
+        return
+    if args[0].lower() == "off":
+        set_setting("autofix_api_key", "")
+        set_setting("autofix_base_url", "")
+        set_setting("autofix_model", "")
+        await reply_premium(update.message, "✅ AI key removed — built-in free engine use hoga.")
+        return
+    key = args[0].strip()
+    base = args[1].strip() if len(args) > 1 else "https://api.openai.com/v1"
+    model = args[2].strip() if len(args) > 2 else "gpt-4o-mini"
+    set_setting("autofix_api_key", key)
+    set_setting("autofix_base_url", base)
+    set_setting("autofix_model", model)
+    await reply_premium(update.message,
+        f"✅ AI key saved.\n🔗 {base}\n🧠 {model}\n\nAb AutoFix isi key se fast chalega.")
 
 # ==========================================================================
 # JOBS
@@ -2944,134 +3593,252 @@ def _panel_delete(file_id):
     delete_file(file_id)
 
 
-PANEL_LOGIN_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>RDX Panel — Login</title>
+PANEL_LOGIN_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RDX Hosting · Admin Login</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0b0f1a;
-font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#e8edf7}
-.card{width:min(380px,92vw);background:#121a2b;border:1px solid #1f2b45;border-radius:18px;padding:26px;
-box-shadow:0 20px 60px rgba(0,0,0,.45)}h1{margin:0 0 6px;font-size:20px}
-p{margin:0 0 18px;color:#8d9cb8;font-size:13px}input{width:100%;padding:13px 14px;border-radius:11px;
-border:1px solid #24324d;background:#0d1524;color:#fff;font-size:15px;outline:none}
-input:focus{border-color:#3b82f6}button{width:100%;margin-top:12px;padding:13px;border:0;border-radius:11px;
-background:linear-gradient(135deg,#2563eb,#7c3aed);color:#fff;font-weight:700;font-size:15px;cursor:pointer}
-.err{margin-top:12px;color:#f87171;font-size:13px;display:none}.badge{display:inline-block;font-size:11px;
-color:#7dd3fc;border:1px solid #1d4ed8;background:#0c1a33;padding:3px 8px;border-radius:999px;margin-bottom:12px}
-</style></head><body><form class="card" method="post" action="/login">
-<div class="badge">RDX HOSTING</div><h1>Admin Panel</h1><p>Password daalo aur apne bots control karo.</p>
-<input type="password" name="password" placeholder="Panel password" autofocus autocomplete="current-password">
-<button type="submit">Login</button><div class="err" id="e"></div></form>
-<script>if(location.search.indexOf('bad=1')>-1){document.getElementById('e').style.display='block';
-document.getElementById('e').textContent='Galat password.';}</script></body></html>"""
+:root{--bg:#05060d;--card:#0c1222;--line:rgba(120,140,200,.16);--txt:#eef2ff;--mut:#8090b5;--acc:#7c6cff;--acc2:#22d3ee}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;display:grid;place-items:center;background:var(--bg);color:var(--txt);
+font-family:'Sora',system-ui,-apple-system,'Segoe UI',sans-serif;overflow:hidden}
+body:before{content:"";position:fixed;inset:-20%;background:
+radial-gradient(600px 400px at 20% 15%,rgba(124,108,255,.32),transparent 60%),
+radial-gradient(700px 500px at 85% 85%,rgba(34,211,238,.22),transparent 60%),
+radial-gradient(500px 400px at 70% 20%,rgba(236,72,153,.18),transparent 60%);
+filter:blur(10px);animation:drift 16s ease-in-out infinite alternate;z-index:0}
+@keyframes drift{to{transform:translate3d(0,-24px,0) scale(1.04)}}
+.grid-bg{position:fixed;inset:0;z-index:0;background-image:linear-gradient(rgba(255,255,255,.03) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.03) 1px,transparent 1px);background-size:44px 44px;mask-image:radial-gradient(circle at 50% 40%,#000 20%,transparent 78%)}
+.card{position:relative;z-index:1;width:min(400px,92vw);padding:30px 28px;border-radius:22px;background:linear-gradient(160deg,rgba(18,26,48,.88),rgba(10,14,28,.94));border:1px solid var(--line);box-shadow:0 30px 80px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.05);backdrop-filter:blur(18px)}
+.logo{display:flex;align-items:center;gap:11px;margin-bottom:22px}
+.mark{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;font-weight:800;font-size:15px;background:linear-gradient(135deg,#7c6cff,#22d3ee);color:#05060d;box-shadow:0 8px 24px rgba(124,108,255,.45)}
+.brand{font-weight:800;letter-spacing:.6px;font-size:15px}
+.brand em{font-style:normal;color:var(--acc2)}
+.sub{font-size:11px;color:var(--mut);letter-spacing:.18em;text-transform:uppercase;margin-top:2px;font-family:'JetBrains Mono',monospace}
+h1{margin:0 0 6px;font-size:23px;font-weight:700;letter-spacing:-.02em}
+p{margin:0 0 20px;color:var(--mut);font-size:13px;line-height:1.55}
+label{display:block;font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--mut);margin:0 0 7px}
+input{width:100%;padding:13px 15px;border-radius:12px;border:1px solid var(--line);background:rgba(7,10,20,.75);color:#fff;font-size:15px;outline:none;transition:.2s;font-family:inherit}
+input:focus{border-color:rgba(124,108,255,.75);box-shadow:0 0 0 4px rgba(124,108,255,.15)}
+button{width:100%;margin-top:16px;padding:13px;border:0;border-radius:12px;background:linear-gradient(135deg,#7c6cff,#3b82f6 55%,#22d3ee);color:#fff;font-weight:700;font-size:15px;cursor:pointer;font-family:inherit;box-shadow:0 12px 30px rgba(59,130,246,.35);transition:.2s}
+button:hover{transform:translateY(-1px);filter:brightness(1.08)}
+.err{display:none;margin-top:13px;padding:10px 12px;border-radius:10px;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.3);color:#fda4af;font-size:12.5px}
+.foot{margin-top:22px;padding-top:16px;border-top:1px solid var(--line);font-size:11px;color:var(--mut);text-align:center;font-family:'JetBrains Mono',monospace}
+</style></head><body>
+<div class="grid-bg"></div>
+<form class="card" method="post" action="/login">
+<div class="logo"><div class="mark">R</div><div><div class="brand">RDX <em>HOSTING</em></div><div class="sub">Control Panel</div></div></div>
+<h1>Welcome back</h1><p>Password enter karo aur apne hosted bots &amp; files control karo.</p>
+<label for="pw">Panel password</label>
+<input id="pw" type="password" name="password" placeholder="••••••••••" autofocus autocomplete="current-password">
+<button type="submit">Login to Dashboard</button>
+<div class="err" id="e">Galat password — dobara try karo.</div>
+<div class="foot">RDX HOSTING ENGINE · v4.0</div></form>
+<script>if(location.search.indexOf('bad=1')>-1){document.getElementById('e').style.display='block';}</script>
+</body></html>"""
 
 
-PANEL_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
+PANEL_HTML = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>RDX Hosting — Control Panel</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#0a0e18;--card:#111a2b;--line:#1e2a42;--txt:#e9eefb;--mut:#8595b3;--ok:#22c55e;--bad:#ef4444;--warn:#f59e0b;--acc:#3b82f6}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:14px}
-header{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);position:sticky;top:0;background:rgba(10,14,24,.92);backdrop-filter:blur(8px);z-index:5;flex-wrap:wrap}
-.logo{font-weight:800;letter-spacing:.5px}.logo span{background:linear-gradient(135deg,#60a5fa,#a78bfa);-webkit-background-clip:text;background-clip:text;color:transparent}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok)}
-.mut{color:var(--mut);font-size:12px}header .sp{margin-left:auto}
-.btn{border:1px solid var(--line);background:#141f33;color:var(--txt);padding:9px 13px;border-radius:10px;cursor:pointer;font-size:13px;font-weight:600}
-.btn:hover{border-color:#2f4166}
-.btn.p{background:linear-gradient(135deg,#2563eb,#7c3aed);border:0}.btn.d{background:#3a1520;border-color:#5b2233;color:#fda4af}
-.btn.s{background:#0f2a1c;border-color:#1d5136;color:#86efac}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;padding:16px 18px 0}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
-.card .k{color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:.7px}
-.card .v{font-size:24px;font-weight:800;margin-top:6px}
-main{padding:16px 18px 40px}
-table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
-th,td{padding:11px 12px;text-align:left;border-bottom:1px solid var(--line);font-size:13px;vertical-align:middle}
-th{color:var(--mut);font-size:11px;text-transform:uppercase;letter-spacing:.6px;background:#0e1626}
-tr:last-child td{border-bottom:0}tr:hover td{background:#0f1829}
-.name{font-weight:700;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;border:1px solid}
-.pill.run{color:#86efac;background:#0d2a1b;border-color:#1d5136}
-.pill.stop{color:#cbd5e1;background:#1a2437;border-color:#2a3a56}
-.pill.err{color:#fda4af;background:#331320;border-color:#5b2233}
-.pill.wait{color:#fcd34d;background:#2f2410;border-color:#57411a}
+:root{--bg:#05060d;--line:rgba(120,140,200,.16);--line2:rgba(120,140,200,.28);--txt:#eef2ff;--mut:#8695b8;--ok:#34d399;--bad:#fb7185;--warn:#fbbf24;--acc:#7c6cff;--acc2:#22d3ee}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--txt);font-family:'Sora',system-ui,-apple-system,'Segoe UI',sans-serif;font-size:14px;-webkit-font-smoothing:antialiased}
+body:before{content:"";position:fixed;inset:-15%;z-index:-2;background:radial-gradient(620px 420px at 12% 4%,rgba(124,108,255,.20),transparent 62%),radial-gradient(700px 500px at 92% 22%,rgba(34,211,238,.13),transparent 60%),radial-gradient(600px 500px at 55% 110%,rgba(236,72,153,.12),transparent 62%);animation:drift 18s ease-in-out infinite alternate}
+@keyframes drift{to{transform:translate3d(0,-18px,0)}}
+body:after{content:"";position:fixed;inset:0;z-index:-1;background-image:linear-gradient(rgba(255,255,255,.025) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.025) 1px,transparent 1px);background-size:46px 46px;mask-image:radial-gradient(circle at 50% 0%,#000 0,transparent 72%)}
+header.top{position:sticky;top:0;z-index:10;display:flex;align-items:center;gap:12px;padding:13px 22px;background:rgba(6,9,18,.78);backdrop-filter:blur(16px);border-bottom:1px solid var(--line);flex-wrap:wrap}
+.mark{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;font-weight:800;font-size:14px;background:linear-gradient(135deg,#7c6cff,#22d3ee);color:#05060d;box-shadow:0 6px 20px rgba(124,108,255,.45)}
+.brand{display:flex;align-items:center;gap:10px}
+.brand b{font-weight:800;letter-spacing:.4px;font-size:15px}
+.brand b em{font-style:normal;color:var(--acc2)}
+.pro{font-size:9px;font-weight:800;letter-spacing:.14em;padding:3px 7px;border-radius:6px;background:linear-gradient(135deg,rgba(124,108,255,.25),rgba(34,211,238,.2));border:1px solid rgba(124,108,255,.45);color:#c7d2fe;margin-left:6px;vertical-align:2px}
+.subline{font-size:11px;color:var(--mut);margin-top:3px;font-family:'JetBrains Mono',monospace}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok);margin-right:5px;vertical-align:middle}
+.sp{flex:1}
+.clock{font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--mut);padding:7px 11px;border:1px solid var(--line);border-radius:9px;background:rgba(10,15,28,.6)}
+.btn{padding:9px 14px;border-radius:10px;border:1px solid var(--line2);background:rgba(16,24,44,.8);color:var(--txt);font-weight:600;font-size:12.5px;cursor:pointer;transition:.18s;font-family:inherit}
+.btn:hover{border-color:rgba(124,108,255,.55);transform:translateY(-1px)}
+.btn.on{background:linear-gradient(135deg,#7c6cff,#3b82f6);border-color:transparent;box-shadow:0 8px 22px rgba(80,110,255,.35)}
+.btn.danger{color:#fda4af;border-color:rgba(251,113,133,.3);background:rgba(60,16,28,.55)}
+main{max-width:1280px;margin:0 auto;padding:20px 22px 48px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(122px,1fr));gap:12px}
+.stat{position:relative;overflow:hidden;padding:15px 16px;border-radius:16px;background:linear-gradient(160deg,rgba(16,24,46,.82),rgba(9,13,26,.86));border:1px solid var(--line);transition:.2s}
+.stat:hover{transform:translateY(-2px);border-color:rgba(124,108,255,.38);box-shadow:0 14px 34px rgba(0,0,0,.35)}
+.stat .k{font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--mut)}
+.stat .v{font-size:25px;font-weight:800;letter-spacing:-.02em;margin-top:6px}
+.stat:after{content:"";position:absolute;right:-20px;top:-20px;width:70px;height:70px;border-radius:50%;background:radial-gradient(circle,rgba(124,108,255,.22),transparent 70%)}
+.board{margin-top:20px;border-radius:18px;border:1px solid var(--line);background:linear-gradient(170deg,rgba(12,18,35,.85),rgba(8,11,22,.9));overflow:hidden}
+.boardhead{display:flex;gap:14px;align-items:flex-end;justify-content:space-between;padding:18px 20px 14px;flex-wrap:wrap}
+.boardhead h2{margin:0;font-size:17px;font-weight:700;letter-spacing:-.01em}
+.boardhead p{margin:4px 0 0;color:var(--mut);font-size:12px}
+.tools{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.search input{padding:9px 13px;border-radius:10px;border:1px solid var(--line);background:rgba(7,10,20,.7);color:#fff;font-size:12.5px;outline:none;width:210px;font-family:inherit}
+.search input:focus{border-color:rgba(124,108,255,.6)}
+.chips{display:flex;gap:6px}
+.chip{padding:7px 11px;border-radius:999px;font-size:11.5px;font-weight:600;border:1px solid var(--line);background:transparent;color:var(--mut);cursor:pointer;font-family:inherit}
+.chip.on{color:#fff;border-color:transparent;background:linear-gradient(135deg,rgba(124,108,255,.9),rgba(59,130,246,.85))}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:780px}
+th{text-align:left;font-size:10.5px;letter-spacing:.13em;text-transform:uppercase;color:var(--mut);font-weight:600;padding:10px 20px;background:rgba(8,12,24,.6);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+td{padding:13px 20px;border-bottom:1px solid rgba(120,140,200,.09);vertical-align:middle}
+tr:hover td{background:rgba(124,108,255,.05)}
+.fname{font-weight:600;max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fmeta{font-family:'JetBrains Mono',monospace;font-size:10.5px;color:var(--mut);margin-top:3px}
+.owner{font-size:12.5px}
+.otype{display:inline-block;font-family:'JetBrains Mono',monospace;font-size:10.5px;padding:3px 8px;border-radius:6px;background:rgba(124,108,255,.12);border:1px solid rgba(124,108,255,.22);color:#c7d2fe}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:10.5px;font-weight:700;letter-spacing:.04em;border:1px solid;font-family:'JetBrains Mono',monospace}
+.pill.run{color:#6ee7b7;border-color:rgba(52,211,153,.35);background:rgba(16,185,129,.12)}
+.pill.stop{color:#cbd5e1;border-color:rgba(148,163,184,.3);background:rgba(148,163,184,.1)}
+.pill.err{color:#fda4af;border-color:rgba(251,113,133,.35);background:rgba(244,63,94,.12)}
+.pill.wait{color:#fcd34d;border-color:rgba(251,191,36,.35);background:rgba(245,158,11,.12)}
 .acts{display:flex;gap:6px;flex-wrap:wrap}
-.mini{border:1px solid var(--line);background:#16223a;color:var(--txt);border-radius:8px;padding:6px 9px;font-size:12px;cursor:pointer}
-.mini.r{background:#0f2a1c;border-color:#1d5136;color:#86efac}.mini.s{background:#2b1a1f;border-color:#5b2233;color:#fda4af}
-#log{position:fixed;inset:0;background:rgba(4,7,13,.82);display:none;place-items:center;padding:18px;z-index:20}
+.mini{display:inline-block;padding:6px 9px;border-radius:8px;font-size:11.5px;font-weight:600;border:1px solid var(--line);background:rgba(18,27,48,.85);color:var(--txt);cursor:pointer;font-family:inherit;transition:.15s;text-decoration:none}
+.mini:hover{border-color:rgba(124,108,255,.5);transform:translateY(-1px)}
+.mini.r{color:#6ee7b7;border-color:rgba(52,211,153,.3);background:rgba(16,185,129,.1)}
+.mini.d{color:#fda4af;border-color:rgba(251,113,133,.3);background:rgba(244,63,94,.1)}
+.mini.ai{color:#fff;border:0;background:linear-gradient(135deg,#7c6cff,#0ea5e9);box-shadow:0 6px 18px rgba(80,110,255,.28)}
+.empty{padding:34px;text-align:center;color:var(--mut);font-size:13px}
+.foot{padding:14px 20px;color:var(--mut);font-size:11px;font-family:'JetBrains Mono',monospace;border-top:1px solid var(--line)}
+#log{position:fixed;inset:0;z-index:50;background:rgba(3,5,12,.8);backdrop-filter:blur(7px);display:none;place-items:center;padding:18px}
 #log.on{display:grid}
-.box{width:min(920px,96vw);background:#0b1220;border:1px solid var(--line);border-radius:16px;overflow:hidden}
-.box header{position:static;background:#0d1626}
-pre{margin:0;padding:14px;max-height:64vh;overflow:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:#c8d6ef;white-space:pre-wrap;word-break:break-word}
-.tools{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--line);flex-wrap:wrap}
-input[type=text]{flex:1;min-width:160px;padding:9px 11px;border-radius:9px;border:1px solid var(--line);background:#0d1524;color:#fff;font-size:13px}
-.foot{color:var(--mut);font-size:11px;padding:14px 4px 0;text-align:center}
-@media(max-width:720px){th:nth-child(2),td:nth-child(2){display:none}.cards{padding:12px}.card .v{font-size:20px}}
+.box{width:min(940px,96vw);border-radius:18px;border:1px solid var(--line2);overflow:hidden;background:#080d1a;box-shadow:0 30px 90px rgba(0,0,0,.6)}
+.box header{position:static;background:rgba(12,18,35,.9);display:flex;align-items:center;gap:10px;padding:13px 16px;border-bottom:1px solid var(--line)}
+.box header b{font-size:13px}
+pre{margin:0;padding:16px;max-height:56vh;overflow:auto;font-family:'JetBrains Mono',monospace;font-size:11.5px;line-height:1.65;color:#c7d6f4;white-space:pre-wrap;word-break:break-word}
+.modaltools{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line);flex-wrap:wrap;background:rgba(10,15,28,.8)}
+.modaltools input{flex:1;min-width:170px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:rgba(7,10,20,.8);color:#fff;font-size:12.5px;font-family:inherit}
+#toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,20px);z-index:60;padding:11px 16px;border-radius:12px;background:rgba(14,22,42,.96);border:1px solid var(--line2);font-size:12.5px;opacity:0;pointer-events:none;transition:.25s;box-shadow:0 14px 40px rgba(0,0,0,.5)}
+#toast.on{opacity:1;transform:translate(-50%,0)}
+@media(max-width:820px){header.top{padding:11px 14px}main{padding:14px 14px 40px}.clock{display:none}.search input{width:150px}.boardhead{padding:14px}}
 </style></head><body>
-<header><div class="dot"></div><div class="logo">RDX <span>HOSTING</span></div>
-<div class="mut" id="clock">—</div><div class="sp"></div>
-<button class="btn s" onclick="refresh()">↻ Refresh</button>
-<button class="btn" id="maint" onclick="toggleMaint()">Maintenance</button>
-<button class="btn d" onclick="logout()">Logout</button></header>
-<div class="cards" id="cards"></div>
-<main><table><thead><tr><th>File</th><th>User</th><th>Type</th><th>Status</th><th>Actions</th></tr></thead>
-<tbody id="rows"></tbody></table><div class="foot">RDX Hosting Engine · auto refresh 5s</div></main>
-<div id="log"><div class="box"><header><b id="logname">Logs</b><div class="sp"></div>
-<button class="btn" onclick="closeLog()">Close</button></header><pre id="logbody">loading…</pre>
-<div class="tools"><input type="text" id="pkg" placeholder="package name (e.g. requests / axios)">
-<button class="btn p" onclick="installPkg()">Install</button>
-<button class="btn" onclick="copyLog()">Copy</button></div></div></div>
+<header class="top">
+ <div class="brand"><div class="mark">R</div><div><b>RDX <em>HOSTING</em><span class="pro">PRO</span></b>
+ <div class="subline"><span class="dot" id="live"></span><span id="statusTxt">connecting…</span></div></div></div>
+ <div class="sp"></div>
+ <div class="clock" id="clock">—</div>
+ <button class="btn" onclick="refresh()">Refresh</button>
+ <button class="btn" id="maint" onclick="toggleMaint()">Maintenance</button>
+ <button class="btn danger" onclick="logout()">Logout</button>
+</header>
+<main>
+ <section class="stats" id="cards"></section>
+ <section class="board">
+  <div class="boardhead">
+   <div><h2>Hosted Files</h2><p id="subtitle">Loading…</p></div>
+   <div class="tools">
+    <div class="search"><input id="q" placeholder="Search file / owner / id" oninput="render()"></div>
+    <div class="chips" id="chips"></div>
+   </div>
+  </div>
+  <div class="tablewrap"><table>
+   <thead><tr><th>File</th><th>Owner</th><th>Type</th><th>Status</th><th>Actions</th></tr></thead>
+   <tbody id="rows"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
+  </table></div>
+  <div class="foot" id="foot">RDX HOSTING ENGINE · v4.0</div>
+ </section>
+</main>
+<div id="log"><div class="box">
+ <header><b id="logname">Logs</b><div class="sp"></div><button class="btn" onclick="closeLog()">Close</button></header>
+ <pre id="logbody">loading…</pre>
+ <div class="modaltools">
+  <input id="pkg" placeholder="pip / npm package (e.g. requests, axios)">
+  <button class="btn" onclick="installPkg()">Install Pkg</button>
+  <button class="btn on" onclick="autofixCur()">AI AutoFix &amp; Run</button>
+  <button class="btn" onclick="copyLog()">Copy</button>
+ </div>
+</div></div>
+<div id="toast"></div>
 <script>
-let state={},curId=null;
+let state={stats:{},files:[]},curId=null,filter='all';
+const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function api(path,opt){const r=await fetch(path,opt);if(r.status===401){location.href='/login';return null}return r.json()}
-function pill(f){if(f.running)return '<span class="pill run">● RUNNING</span>';
-const s=(f.status||'').toLowerCase();
-if(s==='error')return '<span class="pill err">● ERROR</span>';
-if(s==='pending_review')return '<span class="pill wait">● REVIEW</span>';
-if(s==='approved')return '<span class="pill stop">● READY</span>';
-if(s==='rejected')return '<span class="pill err">● REJECTED</span>';
-return '<span class="pill stop">● '+esc(s.toUpperCase())+'</span>';}
+async function api(path,opt){try{const r=await fetch(path,opt);if(r.status===401){location.href='/login';return null}return await r.json()}catch(e){toast('Connection error');return null}}
+function toast(t){const el=$('toast');el.textContent=t;el.classList.add('on');clearTimeout(window._tt);window._tt=setTimeout(()=>el.classList.remove('on'),2600)}
+function pill(f){
+ if(f.running)return '<span class="pill run">● RUNNING</span>';
+ const s=(f.status||'').toLowerCase();
+ if(s==='error')return '<span class="pill err">● ERROR</span>';
+ if(s==='pending_review')return '<span class="pill wait">● REVIEW</span>';
+ if(s==='rejected')return '<span class="pill err">● REJECTED</span>';
+ if(s==='approved')return '<span class="pill stop">● READY</span>';
+ return '<span class="pill stop">● '+esc(s.toUpperCase())+'</span>'}
+function setFilter(f){filter=f;render()}
+function fmtUp(s){if(s<60)return s+'s';if(s<3600)return Math.floor(s/60)+'m';if(s<86400)return Math.floor(s/3600)+'h';return Math.floor(s/86400)+'d'}
+function renderChips(){
+ const defs=[['all','All'],['running','Running'],['review','Review'],['error','Error']];
+ $('chips').innerHTML=defs.map(([k,l])=>`<button class="chip ${filter===k?'on':''}" onclick="setFilter('${k}')">${l}</button>`).join('');
+}
+function filtered(){
+ const q=($('q').value||'').trim().toLowerCase();
+ return state.files.filter(f=>{
+  if(filter==='running'&&!f.running)return false;
+  if(filter==='review'&&f.status!=='pending_review')return false;
+  if(filter==='error'&&!['error','rejected'].includes((f.status||'').toLowerCase()))return false;
+  if(!q)return true;
+  return (f.name+' '+f.user+' '+f.id+' '+(f.entry||'')).toLowerCase().includes(q);
+ });
+}
+function render(){
+ renderChips();
+ const s=state.stats||{};
+ const cards=[['Users',s.users],['Premium',s.premium],['Active Today',s.dau],['Active 7d',s.dau7],['New Today',s.new_today],['Files',s.files_total],['Running',s.files_running],['Pending Pay',s.pending_payments],['Unused Keys',s.unused_keys]];
+ $('cards').innerHTML=cards.map(([k,v])=>`<div class="stat"><div class="k">${k}</div><div class="v">${v==null?'—':v}</div></div>`).join('');
+ $('maint').textContent='Maintenance: '+(s.maintenance?'ON':'OFF');
+ $('maint').className='btn'+(s.maintenance?' on':'');
+ const list=filtered();
+ $('subtitle').textContent=list.length+' of '+state.files.length+' files · auto refresh every 5s';
+ $('rows').innerHTML=list.length?list.map(f=>{
+  const type=(f.entry&&f.entry.includes('.')?f.entry.split('.').pop():(f.name.split('.').pop()||'—')).toUpperCase();
+  return `<tr>
+   <td><div class="fname" title="${esc(f.name)}">${esc(f.name)}</div><div class="fmeta">#${f.id}${f.entry?' · '+esc(f.entry):''}${f.exit_code!=null?' · exit '+f.exit_code:''}</div></td>
+   <td><div class="owner">${esc(f.user)}</div><div class="fmeta">${f.user_id} · ${f.premium?'premium':'free'}</div></td>
+   <td><span class="otype">${esc(type)}</span></td>
+   <td>${pill(f)}</td>
+   <td><div class="acts">
+     ${f.status==='pending_review'?`<button class="mini r" onclick="act('approve',${f.id})">Approve</button>`:''}
+     ${f.running?`<button class="mini d" onclick="act('stop',${f.id})">Stop</button>`:`<button class="mini r" onclick="act('run',${f.id})">Run</button>`}
+     <button class="mini" onclick="act('restart',${f.id})">Restart</button>
+     <button class="mini" onclick="openLog(${f.id})">Logs</button>
+     <button class="mini ai" onclick="autofix(${f.id})">AutoFix</button>
+     <a class="mini" href="/api/download?id=${f.id}">Download</a>
+     <button class="mini d" onclick="act('delete',${f.id})">Delete</button>
+   </div></td></tr>`}).join(''):'<tr><td colspan="5" class="empty">No files match.</td></tr>';
+}
 async function refresh(){const st=await api('/api/state');if(!st)return;state=st;
-const s=st.stats;
-document.getElementById('cards').innerHTML=[
-['Users',s.users],['Premium',s.premium],['Active today',s.dau],['Active 7d',s.dau7],['New today',s.new_today],
-['Files',s.files_total],['Running',s.files_running],
-['Pending payments',s.pending_payments],['Unused keys',s.unused_keys]
-].map(([k,v])=>'<div class="card"><div class="k">'+k+'</div><div class="v">'+v+'</div></div>').join('');
-document.getElementById('maint').textContent='Maintenance: '+(s.maintenance?'ON':'OFF');
-document.getElementById('clock').textContent=new Date().toLocaleTimeString();
-const rows=st.files.map(f=>'<tr><td><div class="name" title="'+esc(f.name)+'">'+esc(f.name)+'</div>'+
-'<div class="mut">#'+f.id+(f.entry?' · '+esc(f.entry):'')+(f.exit_code!=null?' · exit '+f.exit_code:'')+'</div></td>'+
-'<td class="mut">'+esc(f.user)+'<br>'+f.user_id+'<br>'+esc(f.premium?'premium':'free')+'</td>'+
-'<td class="mut">'+esc(f.entry.includes('.')?f.entry.split('.').pop().toUpperCase():(f.name.split('.').pop()||'—').toUpperCase())+'</td>'+
-'<td>'+pill(f)+'</td><td><div class="acts">'+
-(f.running?'<button class="mini s" onclick="act(\\'stop\\','+f.id+')">Stop</button>'
-:'<button class="mini r" onclick="act(\\'run\\','+f.id+')">Run</button>')+
-'<button class="mini" onclick="act(\\'restart\\','+f.id+')">Restart</button>'+
-'<button class="mini" onclick="openLog('+f.id+',\\''+esc(f.name).replace(/'/g,'')+'\\')">Logs</button>'+
-'<button class="mini s" onclick="act(\\'delete\\','+f.id+')">Delete</button>'+
-'</div></td></tr>').join('');
-document.getElementById('rows').innerHTML=rows||'<tr><td colspan="5" class="mut">Abhi koi file nahi hai.</td></tr>';}
-async function act(action,id,extra){const body=Object.assign({action:id?action:action,id:id},extra||{});
-const r=await api('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-if(r&&r.message)alert(r.message);refresh();}
-async function toggleMaint(){await act(state.stats.maintenance?'maint_off':'maint_on',null);}
-async function openLog(id){curId=id;const f=(state.files||[]).find(x=>x.id===id);document.getElementById('logname').textContent='Logs — '+(f?f.name:('#'+id));
-document.getElementById('log').classList.add('on');const r=await api('/api/logs?id='+id);
-document.getElementById('logbody').textContent=r&&r.log?r.log:'No logs yet.';}
-function closeLog(){document.getElementById('log').classList.remove('on');curId=null;}
-async function copyLog(){try{await navigator.clipboard.writeText(document.getElementById('logbody').textContent);alert('Copied')}catch(e){alert('Copy failed')}}
-async function installPkg(){if(!curId)return;const pkg=document.getElementById('pkg').value.trim();if(!pkg)return;
-const r=await api('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({action:'install_pkg',id:curId,pkg:pkg})});
-alert(r&&r.message?r.message:'queued');}
+ $('statusTxt').textContent='live · '+(st.stats&&st.stats.uptime!=null?fmtUp(st.stats.uptime)+' uptime':'online');
+ $('clock').textContent=new Date().toLocaleString();
+ render();}
+async function act(action,id){const r=await api('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:action,id:id})});
+ if(r&&r.message)toast(r.message);refresh();}
+async function autofix(id){toast('AI AutoFix started — 40-50s…');const r=await api('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'autofix',id:id})});
+ if(r&&r.message)toast(r.message);setTimeout(refresh,1500);}
+async function toggleMaint(){const on=state.stats&&state.stats.maintenance;await act(on?'maint_off':'maint_on',0);}
+function openLog(id){curId=id;const f=(state.files||[]).find(x=>x.id===id);
+ $('logname').textContent='Logs — '+(f?f.name:'#'+id);
+ $('log').classList.add('on');loadLog();}
+async function loadLog(){if(!curId)return;const r=await api('/api/logs?id='+curId);
+ $('logbody').textContent=(r&&r.log)?r.log:'No logs yet.';}
+function closeLog(){$('log').classList.remove('on');curId=null;}
+async function copyLog(){try{await navigator.clipboard.writeText($('logbody').textContent);toast('Copied')}catch(e){toast('Copy failed')}}
+async function installPkg(){if(!curId)return;const pkg=$('pkg').value.trim();if(!pkg)return;
+ const r=await api('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'install_pkg',id:curId,pkg:pkg})});
+ toast(r&&r.message?r.message:'queued');}
+async function autofixCur(){if(!curId)return;autofix(curId);setTimeout(loadLog,3000);setTimeout(loadLog,9000);}
 async function logout(){await fetch('/logout',{method:'POST'});location.href='/login'}
-refresh();setInterval(refresh,5000);setInterval(()=>{if(curId)openLog(curId)},5000);
+refresh();setInterval(refresh,5000);setInterval(()=>{if(curId)loadLog()},5000);
 </script></body></html>"""
 
 
 class _PanelHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "RDXPanel/1.0"
+    server_version = "RDXPanel/4.0"
 
     def log_message(self, *args):
         pass
@@ -3154,6 +3921,36 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 except ValueError:
                     fid = 0
                 self._json({"id": fid, "log": read_hosted_logs(fid, 8000)})
+                return
+            if path == "/api/download":
+                if not self._authed():
+                    self._json({"error": "auth"}, 401)
+                    return
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                try:
+                    fid = int(qs.get("id", ["0"])[0])
+                except ValueError:
+                    fid = 0
+                row = get_file(fid)
+                if not row:
+                    self._send("File not found", 404, "text/plain; charset=utf-8")
+                    return
+                fp = row["entry_file"] or ""
+                if not (fp and os.path.isfile(fp)):
+                    cand = os.path.join(_file_dir(fid), os.path.basename(row["file_name"] or ""))
+                    fp = cand if os.path.isfile(cand) else ""
+                if not fp:
+                    self._send("File missing on disk", 404, "text/plain; charset=utf-8")
+                    return
+                try:
+                    with open(fp, "rb") as fh:
+                        data = fh.read()
+                except Exception as e:
+                    self._send(f"read error: {e}", 500, "text/plain; charset=utf-8")
+                    return
+                fname = os.path.basename(fp)
+                self._send(data, 200, "application/octet-stream",
+                           {"Content-Disposition": f'attachment; filename="{fname}"'})
                 return
             self._send("Not found", 404, "text/plain; charset=utf-8")
         except Exception as e:
@@ -3243,6 +4040,19 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if action == "delete":
             _panel_delete(fid)
             return {"ok": True, "message": "deleted"}
+        if action == "autofix":
+            # ✅ v4: AI AutoFix & Run — background me chalta hai (40-50s)
+            def _af_job():
+                try:
+                    ok, lines = autofix_file(fid)
+                    with open(_log_path(fid), "ab") as fh:
+                        fh.write(("\n[panel autofix] " + (" | ".join(lines)) + "\n").encode())
+                except Exception as e:
+                    with open(_log_path(fid), "ab") as fh:
+                        fh.write(f"\n[panel autofix] failed: {e}\n".encode())
+
+            threading.Thread(target=_af_job, daemon=True).start()
+            return {"ok": True, "message": "AI AutoFix started — 40-50s…"}
         if action in ("approve", "reject"):
             set_file_status(fid, "approved" if action == "approve" else "rejected")
             if action == "approve":
@@ -3362,6 +4172,7 @@ def main():
     app.add_handler(CommandHandler(["admin", "panel_admin"], admin_panel_cmd))
     app.add_handler(CommandHandler("panel", panel_cmd))
     app.add_handler(CommandHandler("panelpass", panelpass_cmd))
+    app.add_handler(CommandHandler("aikey", aikey_cmd))
     app.add_handler(CommandHandler("broadcast", broadcast_cmd))
     app.add_handler(CommandHandler("ban", ban_cmd))
     app.add_handler(CommandHandler("key", gen_key_cmd))
@@ -3385,7 +4196,10 @@ def main():
     app.add_handler(CallbackQueryHandler(file_restart_callback, pattern=r"^file_restart:"))
     app.add_handler(CallbackQueryHandler(file_logs_callback, pattern=r"^file_logs:"))
     app.add_handler(CallbackQueryHandler(file_pkg_callback, pattern=r"^file_pkg:"))
+    app.add_handler(CallbackQueryHandler(file_download_callback, pattern=r"^file_download:"))
+    app.add_handler(CallbackQueryHandler(file_autofix_callback, pattern=r"^file_autofix:"))
     app.add_handler(CallbackQueryHandler(file_delete_callback, pattern=r"^file_delete:"))
+    app.add_handler(CallbackQueryHandler(noop_callback, pattern=r"^noop$"))
     app.add_handler(CallbackQueryHandler(contact_reply_callback, pattern=r"^contact_reply:"))
     app.add_handler(CallbackQueryHandler(admin_add_callback, pattern=r"^admin_add$"))
     app.add_handler(CallbackQueryHandler(admin_remove_callback, pattern=r"^admin_remove:"))
