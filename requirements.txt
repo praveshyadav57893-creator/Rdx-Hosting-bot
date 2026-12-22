@@ -13,3 +13,5 @@ cryptography>=42.0.0
 psutil>=5.9.0
 cloudscraper>=1.2.71
 fake-useragent>=1.4.0
+Flask>=3.0,<4.0
+gunicorn>=21.2
